@@ -1,0 +1,16 @@
+[package]
+name = "cell-executor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+azulejos-core = { workspace = true }
+runtime       = { workspace = true }
+state-store   = { workspace = true }
+messaging     = { workspace = true }
+audit         = { workspace = true }
+tokio         = { workspace = true }
+serde         = { workspace = true }
+tracing       = { workspace = true }
+thiserror     = { workspace = true }
+async-trait   = { workspace = true }
