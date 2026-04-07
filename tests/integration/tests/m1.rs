@@ -75,7 +75,7 @@ fn make_app() -> axum::Router {
         module_store:  Arc::new(InMemoryModuleStore::new()),
         cell_registry: Arc::new(InMemoryCellRegistry::new()),
         graph:         Arc::new(InMemoryGraphStore),
-        messaging:     Arc::new(InProcessMessaging),
+        messaging:     Arc::new(InProcessMessaging::new()),
         audit:         Arc::new(SqliteAuditLog::new(audit_conn)),
     });
     router::build(state)

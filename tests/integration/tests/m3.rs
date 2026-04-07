@@ -71,7 +71,7 @@ fn make_app_with_audit() -> (axum::Router, Arc<InMemoryAuditLog>) {
         module_store:  Arc::new(InMemoryModuleStore::new()),
         cell_registry: Arc::new(InMemoryCellRegistry::new()),
         graph:         Arc::new(InMemoryGraphStore),
-        messaging:     Arc::new(InProcessMessaging),
+        messaging:     Arc::new(InProcessMessaging::new()),
         audit:         Arc::clone(&audit) as Arc<dyn audit::AuditLog>,
     });
     (router::build(state), audit)

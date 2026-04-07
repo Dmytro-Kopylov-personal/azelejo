@@ -1,30 +1,93 @@
-use azulejos_core::error::Result;
+use std::collections::{HashMap, VecDeque};
+use std::sync::RwLock;
+
+use azulejos_core::error::{AzulejosError, Result};
 use azulejos_core::ids::CellId;
-use azulejos_core::message::{DropReason, Message, MessageDeliveryStatus, MessageOutcome};
+use azulejos_core::message::{Message, MessageDeliveryStatus, MessageOutcome};
 use tracing::debug;
 
-/// In-process mailbox implementation. Full implementation in M5.
-pub struct InProcessMessaging;
+/// Real in-process mailbox: each cell gets an unbounded VecDeque of Messages.
+///
+/// Graph-level route validation is NOT done here — that responsibility belongs
+/// to the HTTP handler. This struct only enqueues and dequeues.
+///
+/// Uses `RwLock` so concurrent `mailbox_snapshot` calls do not block each other,
+/// while `publish` and `consume` take an exclusive write lock.
+pub struct InProcessMessaging {
+    mailboxes: RwLock<HashMap<CellId, VecDeque<Message>>>,
+}
+
+impl InProcessMessaging {
+    pub fn new() -> Self {
+        Self {
+            mailboxes: RwLock::new(HashMap::new()),
+        }
+    }
+}
+
+impl Default for InProcessMessaging {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[async_trait::async_trait]
 impl crate::MessagingLayer for InProcessMessaging {
     async fn publish(&self, message: Message) -> Result<MessageOutcome> {
+        let outcome = MessageOutcome {
+            message_id: message.id.clone(),
+            to: message.to.clone(),
+            channel_id: message.channel_id.clone(),
+            status: MessageDeliveryStatus::Delivered,
+        };
+
         debug!(
             from = %message.from,
             to = %message.to,
             channel = %message.channel_id.0,
-            "publishing message (stub → drop all)"
+            message_id = %message.id.0,
+            "enqueuing message to mailbox"
         );
-        Ok(MessageOutcome {
-            message_id: message.id,
-            to: message.to,
-            channel_id: message.channel_id,
-            status: MessageDeliveryStatus::Dropped(DropReason::RouteRejected),
-        })
+
+        let mut mailboxes = self
+            .mailboxes
+            .write()
+            .map_err(|e| AzulejosError::Internal(format!("mailbox lock poisoned: {e}")))?;
+
+        mailboxes
+            .entry(message.to.clone())
+            .or_default()
+            .push_back(message);
+
+        Ok(outcome)
     }
 
     async fn consume(&self, cell_id: &CellId) -> Result<Option<Message>> {
-        debug!(cell_id = %cell_id, "consuming message (stub → empty)");
-        Ok(None)
+        let mut mailboxes = self
+            .mailboxes
+            .write()
+            .map_err(|e| AzulejosError::Internal(format!("mailbox lock poisoned: {e}")))?;
+
+        let msg = mailboxes
+            .get_mut(cell_id)
+            .and_then(|q| q.pop_front());
+
+        debug!(cell_id = %cell_id, found = msg.is_some(), "consume from mailbox");
+        Ok(msg)
+    }
+
+    async fn mailbox_snapshot(&self, cell_id: &CellId) -> Result<Vec<Message>> {
+        let mailboxes = self
+            .mailboxes
+            .read()
+            .map_err(|e| AzulejosError::Internal(format!("mailbox lock poisoned: {e}")))?;
+
+        let snapshot: Vec<Message> = mailboxes
+            .get(cell_id)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default();
+
+        debug!(cell_id = %cell_id, count = snapshot.len(), "mailbox snapshot");
+        Ok(snapshot)
     }
 }

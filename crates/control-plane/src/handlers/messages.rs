@@ -1,0 +1,130 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    Json,
+};
+use azulejos_core::ids::{CellId, ChannelId, MessageId, TraceId};
+use azulejos_core::message::Message;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::handlers::ApiError;
+use crate::state::AppState;
+
+// ── Request / response types ──────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct PublishMessageRequest {
+    pub from: CellId,
+    pub to: CellId,
+    pub channel: ChannelId,
+    pub payload: serde_json::Value,
+}
+
+/// Lightweight summary returned by `GET /cells/:id/mailbox`.
+#[derive(Serialize)]
+pub struct MessageSummary {
+    pub message_id: String,
+    pub from: String,
+    pub to: String,
+    pub channel_id: String,
+    pub timestamp: String,
+}
+
+impl From<&Message> for MessageSummary {
+    fn from(m: &Message) -> Self {
+        Self {
+            message_id: m.id.0.to_string(),
+            from: m.from.0.to_string(),
+            to: m.to.0.to_string(),
+            channel_id: m.channel_id.0.clone(),
+            timestamp: m.timestamp.to_rfc3339(),
+        }
+    }
+}
+
+// ── Handlers ──────────────────────────────────────────────────────────────────
+
+/// `POST /messages`
+///
+/// Validates the route against the graph then enqueues the message.
+pub async fn publish_message(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PublishMessageRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let permitted = state
+        .graph
+        .validate_message_route(&req.from, &req.to, &req.channel)
+        .await
+        .map_err(ApiError::from)?;
+
+    if !permitted {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "route not permitted by graph policy" })),
+        ));
+    }
+
+    let payload = serde_json::to_vec(&req.payload)
+        .map_err(|e| ApiError::bad_request(format!("payload serialization failed: {e}")))?;
+
+    let message = Message {
+        id: MessageId::new(),
+        channel_id: req.channel,
+        from: req.from,
+        to: req.to,
+        payload,
+        headers: BTreeMap::new(),
+        trace_id: TraceId::new(),
+        parent_transition_id: None,
+        timestamp: Utc::now(),
+    };
+
+    let message_id = message.id.0.to_string();
+
+    let outcome = state
+        .messaging
+        .publish(message)
+        .await
+        .map_err(ApiError::from)?;
+
+    tracing::debug!(
+        message_id = %message_id,
+        status = ?outcome.status,
+        "message enqueued"
+    );
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "message_id": message_id })),
+    ))
+}
+
+/// `GET /cells/:id/mailbox`
+///
+/// Returns a snapshot of pending messages without consuming them.
+pub async fn get_mailbox(
+    State(state): State<Arc<AppState>>,
+    Path(id_str): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cell_id = parse_cell_id(&id_str)?;
+
+    let messages = state
+        .messaging
+        .mailbox_snapshot(&cell_id)
+        .await
+        .map_err(ApiError::from)?;
+
+    let summaries: Vec<MessageSummary> = messages.iter().map(MessageSummary::from).collect();
+    Ok(Json(json!(summaries)))
+}
+
+fn parse_cell_id(s: &str) -> Result<CellId, ApiError> {
+    let uuid = uuid::Uuid::parse_str(s)
+        .map_err(|_| ApiError::bad_request(format!("invalid cell id: '{s}'")))?;
+    Ok(CellId(uuid))
+}

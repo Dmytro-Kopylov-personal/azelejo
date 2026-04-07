@@ -56,7 +56,7 @@ fn make_app_with_db(db_path: &str) -> axum::Router {
         module_store:  Arc::new(InMemoryModuleStore::new()),
         cell_registry: Arc::new(SqliteCellRegistry::new(Arc::clone(&conn))),
         graph:         Arc::new(SqlitePetgraphStore::new(Arc::clone(&conn)).unwrap()),
-        messaging:     Arc::new(InProcessMessaging),
+        messaging:     Arc::new(InProcessMessaging::new()),
         audit:         Arc::new(SqliteAuditLog::new(Arc::clone(&conn))),
     });
     router::build(state)
