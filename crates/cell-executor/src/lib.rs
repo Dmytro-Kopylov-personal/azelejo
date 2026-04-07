@@ -1,4 +1,3 @@
-use azulejos_core::error::Result;
 use azulejos_core::ids::CellId;
 
 /// The Cell Executor runs one tokio task per cell.

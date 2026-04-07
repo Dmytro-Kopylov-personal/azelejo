@@ -1,6 +1,7 @@
 use crate::ids::{CellId, TransitionId};
 use crate::message::Message;
-use crate::state::StatePatch;
+use crate::policy::Policy;
+use crate::state::{CellState, StatePatch};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +12,11 @@ pub struct TransitionInput {
     /// Revision loaded from State Store before execution.
     /// Used for optimistic concurrency check at commit time.
     pub state_revision_expected: u64,
+    /// Current cell state snapshot (loaded from State Store before execution).
+    /// Passed to the WASM module as the initial state document.
+    pub state: CellState,
+    /// Execution constraints: fuel limit, time limit, memory limit.
+    pub policy: Policy,
     /// Set when transition is triggered by an incoming message.
     pub message: Option<Message>,
     /// Set when transition is triggered by a direct invocation.

@@ -1,23 +1,273 @@
-use azulejos_core::error::Result;
-use azulejos_core::transition::{TransitionInput, TransitionResult, TransitionStatus};
+use azulejos_core::error::{AzulejosError, Result};
+use azulejos_core::ids::{ModuleId, TransitionId};
+use azulejos_core::state::{PatchOp, StatePatch, StateValue};
+use azulejos_core::transition::{
+    LogEntry, LogLevel, TransitionInput, TransitionResult, TransitionStatus,
+    LimitKind,
+};
+use base64::Engine as _;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing::debug;
 
-/// Stub wasmtime-backed runtime engine.
-/// M1 will replace this with a real wasmtime implementation.
-pub struct WasmtimeEngine;
+// ── WASM I/O types ──────────────────────────────────────────────────────────
+
+/// JSON payload written into WASM linear memory before calling `run`.
+#[derive(Serialize)]
+struct WasmInput {
+    state: BTreeMap<String, StateValue>,
+    payload: Option<String>, // base64-encoded invocation bytes, or null
+}
+
+/// JSON payload read from WASM linear memory after `run` returns.
+#[derive(Deserialize)]
+struct WasmOutput {
+    ops: Vec<PatchOp>,
+    logs: Vec<String>,
+}
+
+// ── Execution outcome (returned from spawn_blocking) ────────────────────────
+
+enum ExecOutcome {
+    /// WASM ran to completion and returned a valid output.
+    Success {
+        ops: Vec<PatchOp>,
+        logs: Vec<String>,
+    },
+    /// WASM trapped or the host detected a limit was exceeded.
+    Limited {
+        status: TransitionStatus,
+    },
+    /// Host-level error (bad module bytes, missing export, etc.).
+    HostError(String),
+}
+
+// ── Engine ───────────────────────────────────────────────────────────────────
+
+/// wasmtime-backed WASM runtime.
+///
+/// Compiled `wasmtime::Module` objects are cached by `ModuleId` in a `Mutex<HashMap>`.
+/// Instantiation is cheap and occurs fresh per transition; compilation is expensive
+/// and is cached across transitions.
+pub struct WasmtimeEngine {
+    engine: wasmtime::Engine,
+    module_cache: Arc<Mutex<HashMap<ModuleId, Arc<wasmtime::Module>>>>,
+}
+
+impl WasmtimeEngine {
+    /// Create a new engine with fuel metering enabled.
+    ///
+    /// Panics only if wasmtime fails to create an engine from a hardcoded config,
+    /// which should be impossible in practice.
+    pub fn new() -> Self {
+        let mut config = wasmtime::Config::new();
+        config.consume_fuel(true);
+        let engine = wasmtime::Engine::new(&config)
+            .expect("wasmtime Engine::new with static config must not fail");
+        Self {
+            engine,
+            module_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl Default for WasmtimeEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[async_trait::async_trait]
 impl crate::WasmRuntime for WasmtimeEngine {
-    async fn execute(&self, input: TransitionInput, _wasm: &[u8]) -> Result<TransitionResult> {
-        debug!(cell_id = %input.cell_id, "executing transition (stub)");
+    async fn execute(&self, input: TransitionInput, wasm: &[u8]) -> Result<TransitionResult> {
+        let start_total = Instant::now();
+        let transition_id = TransitionId::new();
+        let cell_id = input.cell_id.clone();
+        let fuel_limit = input.policy.fuel_limit;
+        let time_limit = Duration::from_millis(input.policy.time_limit_ms);
+
+        debug!(cell_id = %cell_id, revision = input.state_revision_expected, "executing WASM transition");
+
+        // Build WasmInput
+        let payload_b64 = input.invocation.as_ref().and_then(|inv| {
+            if inv.bytes.is_empty() {
+                None
+            } else {
+                Some(base64::engine::general_purpose::STANDARD.encode(&inv.bytes))
+            }
+        });
+        let wasm_input = WasmInput {
+            state: input.state.data.clone(),
+            payload: payload_b64,
+        };
+        let input_json = serde_json::to_vec(&wasm_input)
+            .map_err(|e| AzulejosError::Serialization(e))?;
+
+        // Get or compile module (check cache first, compile in spawn_blocking if missing)
+        let module_id = ModuleId::from_wasm_bytes(wasm);
+        let cached = {
+            let cache = self.module_cache.lock()
+                .map_err(|_| AzulejosError::Internal("module cache lock poisoned".into()))?;
+            cache.get(&module_id).cloned()
+        };
+
+        let module: Arc<wasmtime::Module> = if let Some(m) = cached {
+            m
+        } else {
+            let engine_clone = self.engine.clone();
+            let wasm_bytes = wasm.to_vec();
+            let module_id_clone = module_id.clone();
+            let cache_ref = Arc::clone(&self.module_cache);
+
+            let compiled = tokio::task::spawn_blocking(move || {
+                wasmtime::Module::new(&engine_clone, &wasm_bytes)
+            })
+            .await
+            .map_err(|e| AzulejosError::Internal(format!("spawn_blocking join error: {e}")))?
+            .map_err(|e| AzulejosError::Wasm(format!("module compilation failed: {e}")))?;
+
+            let m = Arc::new(compiled);
+            // Re-check cache in case another task compiled concurrently
+            let mut cache = cache_ref.lock()
+                .map_err(|_| AzulejosError::Internal("module cache lock poisoned".into()))?;
+            cache.entry(module_id_clone).or_insert_with(|| Arc::clone(&m));
+            m
+        };
+
+        // Execute synchronously in a blocking thread, wrapped in a time-limit future
+        let engine_clone = self.engine.clone();
+        let exec_future = tokio::task::spawn_blocking(move || {
+            run_in_wasm(engine_clone, module, input_json, fuel_limit)
+        });
+
+        let join_result = tokio::time::timeout(time_limit, exec_future).await;
+
+        let duration_ns = start_total.elapsed().as_nanos() as u64;
+
+        let outcome = match join_result {
+            Err(_elapsed) => ExecOutcome::Limited {
+                status: TransitionStatus::LimitExceeded { limit: LimitKind::Time },
+            },
+            Ok(Err(join_err)) => {
+                ExecOutcome::HostError(format!("spawn_blocking panic: {join_err}"))
+            }
+            Ok(Ok(outcome)) => outcome,
+        };
+
+        let (state_patch, logs, status) = match outcome {
+            ExecOutcome::Success { ops, logs } => {
+                let log_entries: Vec<LogEntry> = logs
+                    .into_iter()
+                    .map(|msg| LogEntry {
+                        level: LogLevel::Info,
+                        message: msg,
+                        fields: BTreeMap::new(),
+                        timestamp: Utc::now(),
+                    })
+                    .collect();
+                (StatePatch { ops }, log_entries, TransitionStatus::Ok)
+            }
+            ExecOutcome::Limited { status } => {
+                (StatePatch::empty(), vec![], status)
+            }
+            ExecOutcome::HostError(msg) => {
+                return Err(AzulejosError::Wasm(msg));
+            }
+        };
+
         Ok(TransitionResult {
-            transition_id: azulejos_core::ids::TransitionId::new(),
-            cell_id: input.cell_id,
-            state_patch: azulejos_core::state::StatePatch::empty(),
+            transition_id,
+            cell_id,
+            state_patch,
             emitted: vec![],
-            status: TransitionStatus::Ok,
-            logs: vec![],
-            duration_ns: 0,
+            status,
+            logs,
+            duration_ns,
         })
     }
+}
+
+/// Run the WASM module synchronously (called inside `spawn_blocking`).
+fn run_in_wasm(
+    engine: wasmtime::Engine,
+    module: Arc<wasmtime::Module>,
+    input_json: Vec<u8>,
+    fuel_limit: u64,
+) -> ExecOutcome {
+    let mut store = wasmtime::Store::new(&engine, ());
+    if let Err(e) = store.set_fuel(fuel_limit) {
+        return ExecOutcome::HostError(format!("set_fuel failed: {e}"));
+    }
+
+    let instance = match wasmtime::Instance::new(&mut store, &module, &[]) {
+        Ok(i) => i,
+        Err(e) => return ExecOutcome::HostError(format!("Instance::new failed: {e}")),
+    };
+
+    let memory = match instance.get_memory(&mut store, "memory") {
+        Some(m) => m,
+        None => return ExecOutcome::HostError("WASM module missing 'memory' export".into()),
+    };
+
+    let alloc = match instance.get_typed_func::<i32, i32>(&mut store, "alloc") {
+        Ok(f) => f,
+        Err(e) => return ExecOutcome::HostError(format!("missing 'alloc' export: {e}")),
+    };
+
+    let run_fn = match instance.get_typed_func::<(i32, i32), i64>(&mut store, "run") {
+        Ok(f) => f,
+        Err(e) => return ExecOutcome::HostError(format!("missing 'run' export: {e}")),
+    };
+
+    // Write WasmInput into WASM memory
+    let input_len = input_json.len() as i32;
+    let input_ptr = match alloc.call(&mut store, input_len) {
+        Ok(p) => p,
+        Err(e) => return classify_wasm_error(e),
+    };
+    if let Err(e) = memory.write(&mut store, input_ptr as usize, &input_json) {
+        return ExecOutcome::HostError(format!("memory write failed: {e}"));
+    }
+
+    // Execute
+    let packed_result = match run_fn.call(&mut store, (input_ptr, input_len)) {
+        Ok(r) => r,
+        Err(e) => return classify_wasm_error(e),
+    };
+
+    // Unpack output pointer and length from packed i64
+    let out_ptr = ((packed_result as u64) >> 32) as usize;
+    let out_len = (packed_result as u64 & 0xFFFF_FFFF) as usize;
+
+    let mut out_bytes = vec![0u8; out_len];
+    if let Err(e) = memory.read(&store, out_ptr, &mut out_bytes) {
+        return ExecOutcome::HostError(format!("memory read failed: {e}"));
+    }
+
+    let wasm_output: WasmOutput = match serde_json::from_slice(&out_bytes) {
+        Ok(o) => o,
+        Err(e) => return ExecOutcome::HostError(format!("WasmOutput deserialise failed: {e}")),
+    };
+
+    ExecOutcome::Success {
+        ops: wasm_output.ops,
+        logs: wasm_output.logs,
+    }
+}
+
+/// Classify a wasmtime error into a `TransitionStatus`.
+///
+/// Fuel exhaustion → `LimitExceeded { Fuel }`.
+/// Any other trap → `Panicked { trap }`.
+fn classify_wasm_error(e: anyhow::Error) -> ExecOutcome {
+    let msg = e.to_string();
+    let status = if msg.contains("all fuel consumed") || msg.contains("OutOfFuel") {
+        TransitionStatus::LimitExceeded { limit: LimitKind::Fuel }
+    } else {
+        TransitionStatus::Panicked { trap: msg }
+    };
+    ExecOutcome::Limited { status }
 }

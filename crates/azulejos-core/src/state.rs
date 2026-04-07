@@ -8,15 +8,20 @@ use std::collections::BTreeMap;
 /// All map variants use `BTreeMap` — not `HashMap`. This guarantees deterministic
 /// key iteration order, which is required for reproducible SHA-256 digests.
 /// Two logically identical state documents must always produce the same digest.
+///
+/// `#[serde(untagged)]` variant order matters for JSON deserialization:
+/// serde tries variants in declaration order and picks the first that succeeds.
+/// Bool must precede Int/Float (JSON `true`/`false` would otherwise match Int),
+/// Int must precede Float (integers would otherwise be widened to f64).
+/// Use `PatchOp::Delete` instead of a Null value.
+/// Use base64-encoded `Text` if raw bytes are needed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum StateValue {
-    Null,
     Bool(bool),
     Int(i64),
     Float(f64),
     Text(String),
-    Bytes(Vec<u8>),
     List(Vec<StateValue>),
     Map(BTreeMap<String, StateValue>),
 }

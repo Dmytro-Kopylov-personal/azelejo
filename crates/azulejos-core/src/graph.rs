@@ -1,4 +1,4 @@
-use crate::ids::{CellId, ChannelId, EdgeId, SchemaId};
+use crate::ids::{CellId, ChannelId, EdgeId};
 use serde::{Deserialize, Serialize};
 
 /// The role of a node (cell) in the graph topology.

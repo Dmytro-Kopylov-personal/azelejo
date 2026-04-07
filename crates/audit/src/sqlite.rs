@@ -1,5 +1,5 @@
 use azulejos_core::error::{AzulejosError, Result};
-use azulejos_core::ids::{AuditId, ContentDigest, TransitionId};
+use azulejos_core::ids::{AuditId, TransitionId};
 use azulejos_core::receipt::Receipt;
 use azulejos_core::transition::TransitionResult;
 use tracing::debug;

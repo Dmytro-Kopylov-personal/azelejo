@@ -1,5 +1,4 @@
 use azulejos_core::error::Result;
-use azulejos_core::ids::CellId;
 use azulejos_core::policy::Policy;
 
 /// Trait for policy evaluation.

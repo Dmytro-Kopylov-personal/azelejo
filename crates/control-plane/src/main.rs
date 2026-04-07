@@ -11,11 +11,13 @@ async fn main() {
     info!("starting azulejos control plane");
 
     let state = Arc::new(control_plane::state::AppState {
-        runtime:     Arc::new(runtime::engine::WasmtimeEngine),
-        state_store: Arc::new(state_store::sqlite::SqliteStateStore),
-        graph:       Arc::new(graph::store::SqlitePetgraphStore),
-        messaging:   Arc::new(messaging::mailbox::InProcessMessaging),
-        audit:       Arc::new(audit::sqlite::SqliteAuditLog),
+        runtime:        Arc::new(runtime::engine::WasmtimeEngine::new()),
+        state_store:    Arc::new(state_store::InMemoryStateStore::new()),
+        module_store:   Arc::new(runtime::module_store::InMemoryModuleStore::new()),
+        cell_registry:  Arc::new(state_store::InMemoryCellRegistry::new()),
+        graph:          Arc::new(graph::store::SqlitePetgraphStore),
+        messaging:      Arc::new(messaging::mailbox::InProcessMessaging),
+        audit:          Arc::new(audit::sqlite::SqliteAuditLog),
     });
 
     let app = control_plane::router::build(state);

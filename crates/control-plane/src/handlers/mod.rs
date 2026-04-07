@@ -1,0 +1,49 @@
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::json;
+
+pub mod cells;
+pub mod modules;
+
+/// Unified API error type that converts to an axum response.
+pub struct ApiError(StatusCode, String);
+
+impl ApiError {
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self(StatusCode::NOT_FOUND, msg.into())
+    }
+
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self(StatusCode::CONFLICT, msg.into())
+    }
+
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self(StatusCode::BAD_REQUEST, msg.into())
+    }
+
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, msg.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<azulejos_core::error::AzulejosError> for ApiError {
+    fn from(e: azulejos_core::error::AzulejosError) -> Self {
+        use azulejos_core::error::AzulejosError;
+        match e {
+            AzulejosError::CellNotFound(_) => Self::not_found(e.to_string()),
+            AzulejosError::ModuleNotFound(_) => Self::not_found(e.to_string()),
+            AzulejosError::CellNotIdle(_) => Self::conflict(e.to_string()),
+            AzulejosError::RevisionConflict { .. } => Self::conflict(e.to_string()),
+            _ => Self::internal(e.to_string()),
+        }
+    }
+}
