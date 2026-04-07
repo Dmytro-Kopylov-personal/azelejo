@@ -1,0 +1,25 @@
+[package]
+name = "control-plane"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "azulejos"
+path = "src/main.rs"
+
+[dependencies]
+azulejos-core  = { workspace = true }
+runtime        = { workspace = true }
+state-store    = { workspace = true }
+graph          = { workspace = true }
+messaging      = { workspace = true }
+cell-executor  = { workspace = true }
+policy         = { workspace = true }
+audit          = { workspace = true }
+tokio          = { workspace = true }
+axum           = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
+tracing        = { workspace = true }
+tracing-subscriber = { workspace = true }
+thiserror      = { workspace = true }

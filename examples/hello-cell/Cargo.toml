@@ -1,0 +1,10 @@
+[package]
+name = "hello-cell"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+azulejos-core = { workspace = true }
+tokio         = { workspace = true }
+tracing       = { workspace = true }
+tracing-subscriber = { workspace = true }

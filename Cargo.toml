@@ -1,0 +1,76 @@
+[workspace]
+members = [
+    "crates/azulejos-core",
+    "crates/control-plane",
+    "crates/runtime",
+    "crates/state-store",
+    "crates/graph",
+    "crates/messaging",
+    "crates/cell-executor",
+    "crates/policy",
+    "crates/audit",
+    "examples/hello-cell",
+    "examples/ping-pong",
+    "examples/small-swarm",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "TBD"
+
+[workspace.dependencies]
+# Shared types
+azulejos-core    = { path = "crates/azulejos-core" }
+
+# Internal crates
+control-plane    = { path = "crates/control-plane" }
+runtime          = { path = "crates/runtime" }
+state-store      = { path = "crates/state-store" }
+graph            = { path = "crates/graph" }
+messaging        = { path = "crates/messaging" }
+cell-executor    = { path = "crates/cell-executor" }
+policy           = { path = "crates/policy" }
+audit            = { path = "crates/audit" }
+
+# Async
+tokio            = { version = "1", features = ["full"] }
+
+# HTTP
+axum             = { version = "0.7" }
+tower            = { version = "0.4" }
+
+# Serialization
+serde            = { version = "1", features = ["derive"] }
+serde_json       = { version = "1" }
+
+# SQLite
+rusqlite         = { version = "0.31", features = ["bundled"] }
+
+# Graph
+petgraph         = { version = "0.6" }
+
+# WASM
+wasmtime         = { version = "22" }
+
+# Cryptography
+sha2             = { version = "0.10" }
+hex              = { version = "0.4" }
+
+# UUIDs
+uuid             = { version = "1", features = ["v4", "serde"] }
+
+# Time
+chrono           = { version = "0.4", features = ["serde"] }
+
+# Error handling
+thiserror        = { version = "1" }
+anyhow           = { version = "1" }
+
+# Async traits
+async-trait      = { version = "0.1" }
+
+# Logging
+tracing          = { version = "0.1" }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

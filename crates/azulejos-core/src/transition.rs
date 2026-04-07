@@ -1,0 +1,88 @@
+use crate::ids::{CellId, TransitionId};
+use crate::message::Message;
+use crate::state::StatePatch;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// All information passed into a WASM transition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransitionInput {
+    pub cell_id: CellId,
+    /// Revision loaded from State Store before execution.
+    /// Used for optimistic concurrency check at commit time.
+    pub state_revision_expected: u64,
+    /// Set when transition is triggered by an incoming message.
+    pub message: Option<Message>,
+    /// Set when transition is triggered by a direct invocation.
+    pub invocation: Option<InvocationPayload>,
+    pub context: ExecutionContext,
+}
+
+/// Raw payload for a direct cell invocation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvocationPayload {
+    pub bytes: Vec<u8>,
+}
+
+/// Contextual metadata injected into every transition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionContext {
+    pub trace_id: crate::ids::TraceId,
+    pub parent_transition_id: Option<TransitionId>,
+    pub triggered_at: DateTime<Utc>,
+}
+
+/// The result returned by the runtime after a WASM transition completes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransitionResult {
+    pub transition_id: TransitionId,
+    pub cell_id: CellId,
+    /// Proposed state change. The runtime applies this after validation.
+    pub state_patch: StatePatch,
+    /// Messages the cell wants to emit. Validated against graph+policy before delivery.
+    pub emitted: Vec<Message>,
+    pub status: TransitionStatus,
+    pub logs: Vec<LogEntry>,
+    pub duration_ns: u64,
+}
+
+/// The outcome status of a transition execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransitionStatus {
+    Ok,
+    /// WASM function returned an error result.
+    Failed { reason: String },
+    /// WASM execution trapped (e.g. unreachable instruction).
+    Panicked { trap: String },
+    /// Fuel, memory, or time limit exceeded.
+    LimitExceeded { limit: LimitKind },
+    /// State commit failed due to revision mismatch (optimistic concurrency).
+    /// On direct-invocation path: returned to caller for retry.
+    /// On message-triggered path: Cell Executor retries internally.
+    Conflict { expected: u64, actual: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LimitKind {
+    Memory,
+    Fuel,
+    Time,
+}
+
+/// A single structured log entry emitted by a cell during a transition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub level: LogLevel,
+    pub message: String,
+    pub fields: std::collections::BTreeMap<String, serde_json::Value>,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}

@@ -1,0 +1,27 @@
+use std::sync::Arc;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env())
+        .init();
+
+    info!("starting azulejos control plane");
+
+    let state = Arc::new(control_plane::state::AppState {
+        runtime:     Arc::new(runtime::engine::WasmtimeEngine),
+        state_store: Arc::new(state_store::sqlite::SqliteStateStore),
+        graph:       Arc::new(graph::store::SqlitePetgraphStore),
+        messaging:   Arc::new(messaging::mailbox::InProcessMessaging),
+        audit:       Arc::new(audit::sqlite::SqliteAuditLog),
+    });
+
+    let app = control_plane::router::build(state);
+    let addr = "0.0.0.0:3000";
+    info!("listening on {}", addr);
+
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    axum::serve(listener, app).await.unwrap();
+}
