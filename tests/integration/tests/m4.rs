@@ -359,3 +359,118 @@ async fn test_graph_persists_across_store_recreation() {
         "edge {edge_id} must survive store recreation: {body}"
     );
 }
+
+// ── validate_message_route unit tests ────────────────────────────────────────
+// These test SqlitePetgraphStore directly (not via HTTP) because the function
+// is not exposed as an endpoint — it gates inter-cell messaging internally.
+
+use azulejos_core::{CellId, ChannelId, EdgeDirection, EdgeKind};
+use graph::GraphStore;
+
+fn make_graph_store() -> SqlitePetgraphStore {
+    let conn = rusqlite::Connection::open(":memory:").unwrap();
+    graph::schema::apply_schema(&conn).unwrap();
+    let conn = Arc::new(std::sync::Mutex::new(conn));
+    SqlitePetgraphStore::new(conn).unwrap()
+}
+
+#[tokio::test]
+async fn test_validate_unidirectional_edge_permits_forward_only() {
+    let store = make_graph_store();
+    let cell_a = CellId::new();
+    let cell_b = CellId::new();
+    let channel = ChannelId("ch-1".to_string());
+
+    store.add_node(&cell_a, NodeRole::Worker).await.unwrap();
+    store.add_node(&cell_b, NodeRole::Worker).await.unwrap();
+    store.add_edge(
+        cell_a.clone(), cell_b.clone(),
+        EdgeKind::MessageChannel {
+            channels: vec![channel.clone()],
+            direction: EdgeDirection::Unidirectional,
+        },
+    ).await.unwrap();
+
+    assert!(store.validate_message_route(&cell_a, &cell_b, &channel).await.unwrap(),
+        "forward direction must be permitted");
+    assert!(!store.validate_message_route(&cell_b, &cell_a, &channel).await.unwrap(),
+        "reverse direction must be denied on Unidirectional edge");
+}
+
+#[tokio::test]
+async fn test_validate_bidirectional_edge_permits_both_directions() {
+    let store = make_graph_store();
+    let cell_a = CellId::new();
+    let cell_b = CellId::new();
+    let channel = ChannelId("ch-2".to_string());
+
+    store.add_node(&cell_a, NodeRole::Worker).await.unwrap();
+    store.add_node(&cell_b, NodeRole::Worker).await.unwrap();
+    store.add_edge(
+        cell_a.clone(), cell_b.clone(),
+        EdgeKind::MessageChannel {
+            channels: vec![channel.clone()],
+            direction: EdgeDirection::Bidirectional,
+        },
+    ).await.unwrap();
+
+    assert!(store.validate_message_route(&cell_a, &cell_b, &channel).await.unwrap(),
+        "A→B must be permitted");
+    assert!(store.validate_message_route(&cell_b, &cell_a, &channel).await.unwrap(),
+        "B→A must be permitted on Bidirectional edge");
+}
+
+#[tokio::test]
+async fn test_validate_channel_not_in_edge_is_denied() {
+    let store = make_graph_store();
+    let cell_a = CellId::new();
+    let cell_b = CellId::new();
+    let allowed = ChannelId("ch-allowed".to_string());
+    let denied  = ChannelId("ch-denied".to_string());
+
+    store.add_node(&cell_a, NodeRole::Worker).await.unwrap();
+    store.add_node(&cell_b, NodeRole::Worker).await.unwrap();
+    store.add_edge(
+        cell_a.clone(), cell_b.clone(),
+        EdgeKind::MessageChannel {
+            channels: vec![allowed],
+            direction: EdgeDirection::Unidirectional,
+        },
+    ).await.unwrap();
+
+    assert!(!store.validate_message_route(&cell_a, &cell_b, &denied).await.unwrap(),
+        "channel not listed in edge must be denied");
+}
+
+#[tokio::test]
+async fn test_validate_depends_on_edge_does_not_permit_messaging() {
+    let store = make_graph_store();
+    let cell_a = CellId::new();
+    let cell_b = CellId::new();
+    let channel = ChannelId("ch-3".to_string());
+
+    store.add_node(&cell_a, NodeRole::Worker).await.unwrap();
+    store.add_node(&cell_b, NodeRole::Worker).await.unwrap();
+    store.add_edge(
+        cell_a.clone(), cell_b.clone(),
+        EdgeKind::DependsOn { lifecycle_coupled: false },
+    ).await.unwrap();
+
+    assert!(!store.validate_message_route(&cell_a, &cell_b, &channel).await.unwrap(),
+        "DependsOn edge must not permit messaging");
+}
+
+#[tokio::test]
+async fn test_validate_no_edge_is_denied() {
+    let store = make_graph_store();
+    let cell_a = CellId::new();
+    let cell_b = CellId::new();
+    let channel = ChannelId("ch-4".to_string());
+
+    store.add_node(&cell_a, NodeRole::Worker).await.unwrap();
+    store.add_node(&cell_b, NodeRole::Worker).await.unwrap();
+    // No edge added
+
+    assert!(!store.validate_message_route(&cell_a, &cell_b, &channel).await.unwrap(),
+        "no edge must default-deny");
+}

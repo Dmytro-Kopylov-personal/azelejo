@@ -29,7 +29,7 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let app = control_plane::router::build(state);
-    let addr = "0.0.0.0:3000";
+    let addr = std::env::var("AZULEJOS_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".to_string());
     info!("listening on {}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
