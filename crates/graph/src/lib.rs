@@ -10,6 +10,10 @@ use azulejos_core::ids::{CellId, ChannelId, EdgeId};
 #[async_trait::async_trait]
 pub trait GraphStore: Send + Sync {
     /// Register a cell as a node in the graph.
+    ///
+    /// **Idempotent**: calling `add_node` twice with the same `cell_id` is a no-op —
+    /// the second call succeeds silently without updating the stored role.
+    /// This matches `INSERT OR IGNORE` semantics in the SQLite backend.
     async fn add_node(&self, cell_id: &CellId, role: NodeRole) -> Result<()>;
     /// Add a directed edge between two cells. Returns the new EdgeId.
     async fn add_edge(&self, from: CellId, to: CellId, kind: EdgeKind) -> Result<EdgeId>;

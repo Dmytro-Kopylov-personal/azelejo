@@ -101,21 +101,47 @@ impl SqlitePetgraphStore {
         let mut edge_index = self.edge_index.write().map_err(|e| lock_err("edge_index", e))?;
 
         for cell_id_str in node_rows {
-            let cell_id = parse_cell_id(&cell_id_str)?;
+            let cell_id = match parse_cell_id(&cell_id_str) {
+                Ok(id) => id,
+                Err(e) => {
+                    tracing::error!(raw = %cell_id_str, error = %e, "skipping malformed cell_id in graph_nodes during rebuild");
+                    continue;
+                }
+            };
             let idx = graph.add_node(cell_id.clone());
             node_index.insert(cell_id, idx);
         }
 
         for (edge_id_str, from_str, to_str) in edge_rows {
-            let edge_id = parse_edge_id(&edge_id_str)?;
-            let from = parse_cell_id(&from_str)?;
-            let to = parse_cell_id(&to_str)?;
+            let edge_id = match parse_edge_id(&edge_id_str) {
+                Ok(id) => id,
+                Err(e) => {
+                    tracing::error!(raw = %edge_id_str, error = %e, "skipping malformed edge_id in graph_edges during rebuild");
+                    continue;
+                }
+            };
+            let from = match parse_cell_id(&from_str) {
+                Ok(id) => id,
+                Err(e) => {
+                    tracing::error!(raw = %from_str, error = %e, "skipping edge with malformed from_cell during rebuild");
+                    continue;
+                }
+            };
+            let to = match parse_cell_id(&to_str) {
+                Ok(id) => id,
+                Err(e) => {
+                    tracing::error!(raw = %to_str, error = %e, "skipping edge with malformed to_cell during rebuild");
+                    continue;
+                }
+            };
 
             if let (Some(&from_idx), Some(&to_idx)) =
                 (node_index.get(&from), node_index.get(&to))
             {
                 let eidx = graph.add_edge(from_idx, to_idx, edge_id.clone());
                 edge_index.insert(edge_id, eidx);
+            } else {
+                tracing::error!(edge_id = ?edge_id, %from, %to, "edge references unknown node during rebuild — skipping petgraph sync (SQLite record retained)");
             }
         }
 
@@ -204,6 +230,11 @@ impl crate::GraphStore for SqlitePetgraphStore {
         {
             let eidx = graph.add_edge(from_idx, to_idx, edge_id.clone());
             edge_index.insert(edge_id.clone(), eidx);
+        } else {
+            // Both nodes were just validated to exist in SQLite, so a missing
+            // petgraph entry indicates a desync (e.g. prior lock-poison recovery).
+            // The edge is durable in SQLite; log so an operator can investigate.
+            tracing::error!(edge_id = ?edge_id, %from, %to, "petgraph node missing after SQLite validation — edge committed but petgraph not updated");
         }
 
         debug!(edge_id = ?edge_id, from = %from, to = %to, "graph edge added");
@@ -372,6 +403,9 @@ impl crate::GraphStore for InMemoryGraphStore {
         to: &CellId,
         channel: &ChannelId,
     ) -> Result<bool> {
+        // IMPORTANT: This implementation always returns false (deny-all).
+        // Do NOT use InMemoryGraphStore in tests that exercise message routing —
+        // all route validation will silently fail. Use SqlitePetgraphStore instead.
         debug!(from = %from, to = %to, channel = %channel.0, "validate_message_route (no-op → deny)");
         Ok(false)
     }
