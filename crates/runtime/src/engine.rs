@@ -79,6 +79,8 @@ impl crate::WasmRuntime for WasmtimeEngine {
         let cell_id = input.cell_id.clone();
         let fuel_limit = input.policy.fuel_limit;
         let time_limit = Duration::from_millis(input.policy.time_limit_ms);
+        let state_before_digest = input.state.digest.clone();
+        let trace_id = input.context.trace_id.clone();
 
         debug!(cell_id = %cell_id, revision = input.state_revision_expected, "executing WASM transition");
 
@@ -172,11 +174,17 @@ impl crate::WasmRuntime for WasmtimeEngine {
         Ok(TransitionResult {
             transition_id,
             cell_id,
+            module_id: module_id.clone(),
+            trace_id,
             state_patch,
             emitted: vec![],
             status,
             logs,
             duration_ns,
+            state_before_digest: state_before_digest.clone(),
+            // Initialised to before-digest; the handler overrides this with the
+            // real post-commit digest once the state store confirms the write.
+            state_after_digest: state_before_digest,
         })
     }
 }

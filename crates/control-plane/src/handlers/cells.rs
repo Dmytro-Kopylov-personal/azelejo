@@ -5,7 +5,8 @@ use axum::{
     Json,
 };
 use azulejos_core::cell::{Cell, CellStatus, CellSummary, CreateCellRequest};
-use azulejos_core::ids::{CellId, TraceId, TransitionId};
+use azulejos_core::ids::{CellId, ContentDigest, TraceId, TransitionId};
+use azulejos_core::receipt::Receipt;
 use azulejos_core::state::StatePatch;
 use azulejos_core::transition::{ExecutionContext, InvocationPayload, TransitionInput, TransitionStatus};
 use base64::Engine as _;
@@ -114,12 +115,12 @@ pub async fn get_cell(
 /// Executes a WASM transition for the given cell.
 ///
 /// Returns `409 Conflict` if the cell is not `Idle`.
-/// Returns a `TransitionResult` JSON on success (even if the WASM itself failed or panicked).
+/// Returns `{"transition": TransitionResult, "receipt": Receipt}` on success.
 pub async fn invoke_cell(
     State(state): State<Arc<AppState>>,
     Path(id_str): Path<String>,
     body: Bytes,
-) -> Result<Json<azulejos_core::transition::TransitionResult>, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let cell_id = parse_cell_id(&id_str)?;
 
     // Parse request body (empty body = no payload)
@@ -137,6 +138,9 @@ pub async fn invoke_cell(
             .map_err(|e| ApiError::bad_request(format!("invalid base64 payload: {e}")))?,
         None => vec![],
     };
+
+    // input_digest covers the raw invocation payload bytes (deterministic, cheap).
+    let input_digest = ContentDigest::of(&payload_bytes);
 
     // Atomically check Idle and claim Running in a single write-lock operation.
     // Prevents the TOCTOU race where two concurrent invocations both observe Idle.
@@ -189,7 +193,7 @@ pub async fn invoke_cell(
         .execute(transition_input, &wasm_bytes)
         .await;
 
-    let result = exec_result.map_err(|e| {
+    let mut result = exec_result.map_err(|e| {
         // Attempt to reset cell to Idle on host-level error; log if that also fails.
         let registry = Arc::clone(&state.cell_registry);
         let cid = cell_id.clone();
@@ -214,6 +218,16 @@ pub async fn invoke_cell(
             )
             .await
             .map_err(|e| ApiError::conflict(e.to_string()))?;
+
+        // Load the committed state to obtain the real post-commit digest.
+        match state.state_store.load(&cell_id).await {
+            Ok(new_state) => {
+                result.state_after_digest = new_state.digest;
+            }
+            Err(err) => {
+                tracing::warn!(cell_id = %cell_id, error = %err, "could not load post-commit state for digest");
+            }
+        }
     }
 
     // Only reset to Idle after the state commit has durably succeeded (or was skipped).
@@ -225,7 +239,37 @@ pub async fn invoke_cell(
         tracing::error!(cell_id = %cell_id, error = %err, "failed to reset cell to Idle");
     }
 
-    Ok(Json(result))
+    // Compute output_digest over the patch the cell declared.
+    let output_digest = ContentDigest::of_json(&result.state_patch)
+        .map_err(|e| ApiError::internal(format!("output digest error: {e}")))?;
+
+    let receipt = Receipt {
+        transition_id: result.transition_id.clone(),
+        cell_id: cell_id.clone(),
+        module_id: cell.module_id.clone(),
+        policy_digest: cell.policy.digest.clone(),
+        input_digest,
+        output_digest,
+        state_before_digest: result.state_before_digest.clone(),
+        state_after_digest: result.state_after_digest.clone(),
+        status: result.status.clone(),
+        message_outcomes: vec![],
+        timestamp: Utc::now(),
+    };
+
+    // Record in audit — best-effort: a logging failure must not fail the request.
+    if let Err(err) = state.audit.record_transition(&result, &receipt).await {
+        tracing::warn!(
+            transition_id = %result.transition_id.0,
+            error = %err,
+            "audit record failed"
+        );
+    }
+
+    Ok(Json(json!({
+        "transition": result,
+        "receipt": receipt,
+    })))
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

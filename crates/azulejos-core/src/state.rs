@@ -50,6 +50,53 @@ impl StatePatch {
     pub fn empty() -> Self {
         Self { ops: vec![] }
     }
+
+    /// Apply this patch to a copy of the given state data map and return the result.
+    ///
+    /// Used by the control-plane handler to compute `state_after_digest` before
+    /// (or instead of) reloading from the state store.
+    pub fn apply_to_data(
+        &self,
+        data: &BTreeMap<String, StateValue>,
+    ) -> crate::error::Result<BTreeMap<String, StateValue>> {
+        let mut result = data.clone();
+        for op in &self.ops {
+            match op {
+                PatchOp::Set { key, value } => {
+                    result.insert(key.clone(), value.clone());
+                }
+                PatchOp::Delete { key } => {
+                    result.remove(key);
+                }
+                PatchOp::Increment { key, delta } => {
+                    let current = match result.get(key) {
+                        None => 0i64,
+                        Some(StateValue::Int(n)) => *n,
+                        Some(other) => {
+                            return Err(crate::error::AzulejosError::Internal(format!(
+                                "Increment: key '{key}' has non-Int value ({other:?})"
+                            )));
+                        }
+                    };
+                    result.insert(key.clone(), StateValue::Int(current + *delta));
+                }
+                PatchOp::Append { key, value } => {
+                    let entry = result
+                        .entry(key.clone())
+                        .or_insert_with(|| StateValue::List(vec![]));
+                    match entry {
+                        StateValue::List(v) => v.push(value.clone()),
+                        other => {
+                            return Err(crate::error::AzulejosError::Internal(format!(
+                                "Append: key '{key}' has non-List value ({other:?})"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
 }
 
 /// A single operation in a state patch.

@@ -61,7 +61,14 @@ fn test_wasm_bytes() -> Vec<u8> {
 
 /// Construct a fresh axum Router backed entirely by in-memory stores.
 /// Every call returns an independent instance — tests never share state.
+/// An in-memory SQLite connection is used solely for the audit log.
 fn make_app() -> axum::Router {
+    let audit_conn = rusqlite::Connection::open_in_memory()
+        .expect("in-memory SQLite for audit must open");
+    audit::schema::apply_schema(&audit_conn)
+        .expect("audit schema must apply");
+    let audit_conn = Arc::new(std::sync::Mutex::new(audit_conn));
+
     let state = Arc::new(AppState {
         runtime:       Arc::new(WasmtimeEngine::new().unwrap()),
         state_store:   Arc::new(InMemoryStateStore::new()),
@@ -69,7 +76,7 @@ fn make_app() -> axum::Router {
         cell_registry: Arc::new(InMemoryCellRegistry::new()),
         graph:         Arc::new(SqlitePetgraphStore),
         messaging:     Arc::new(InProcessMessaging),
-        audit:         Arc::new(SqliteAuditLog),
+        audit:         Arc::new(SqliteAuditLog::new(audit_conn)),
     });
     router::build(state)
 }
@@ -185,7 +192,7 @@ async fn test_invoke_cell_transition_status_is_ok() {
 
     let (status, body) = post_invoke(&app, &cell_id).await;
     assert_eq!(status, StatusCode::OK, "invoke returned HTTP error: {body}");
-    assert_eq!(body["status"], "Ok", "expected TransitionStatus::Ok, got: {body}");
+    assert_eq!(body["transition"]["status"], "Ok", "expected TransitionStatus::Ok, got: {body}");
 }
 
 /// Full pipeline: invoke produces a Set patch op with key=result, value=ok.
@@ -195,7 +202,7 @@ async fn test_invoke_cell_patch_has_expected_set_op() {
     let (_, cell_id) = register_and_create(&app).await;
     let (_, body) = post_invoke(&app, &cell_id).await;
 
-    let op = &body["state_patch"]["ops"][0];
+    let op = &body["transition"]["state_patch"]["ops"][0];
     assert_eq!(op["op"],    "set",    "expected patch op 'set', got: {op}");
     assert_eq!(op["key"],   "result", "expected patch key 'result', got: {op}");
     assert_eq!(op["value"], "ok",     "expected patch value 'ok', got: {op}");
@@ -208,7 +215,7 @@ async fn test_invoke_cell_log_entry_contains_hello_from_wasm() {
     let (_, cell_id) = register_and_create(&app).await;
     let (_, body) = post_invoke(&app, &cell_id).await;
 
-    let first_log = &body["logs"][0];
+    let first_log = &body["transition"]["logs"][0];
     assert_eq!(
         first_log["message"], "hello from wasm",
         "expected log message 'hello from wasm', got: {first_log}"

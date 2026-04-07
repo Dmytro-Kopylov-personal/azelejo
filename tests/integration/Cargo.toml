@@ -31,3 +31,6 @@ wat            = "1"
 # M2 SQLite integration tests
 rusqlite       = { workspace = true }
 tempfile       = "3"
+
+# M3 tests
+uuid           = { workspace = true }
