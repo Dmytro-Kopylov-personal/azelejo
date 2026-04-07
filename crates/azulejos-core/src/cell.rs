@@ -1,7 +1,6 @@
-use crate::ids::{CellId, ModuleId, PolicyId, TransitionId};
+use crate::ids::{CellId, ModuleId};
 use crate::graph::NodeRole;
 use crate::policy::Policy;
-use crate::state::CellState;
 use serde::{Deserialize, Serialize};
 
 /// The lifecycle status of a cell.
@@ -23,12 +22,13 @@ pub enum CellStatus {
     Terminated,
 }
 
-/// A deployed execution unit: module + state + policy + identity + graph position.
+/// A deployed execution unit: module + policy + identity + graph position.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cell {
     pub id: CellId,
     pub module_id: ModuleId,
-    pub policy_id: PolicyId,
+    /// Full policy document. `policy.id` is the content-addressed PolicyId.
+    pub policy: Policy,
     pub role: NodeRole,
     pub status: CellStatus,
 }

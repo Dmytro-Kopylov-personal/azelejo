@@ -1,6 +1,6 @@
 use azulejos_core::error::Result;
 use azulejos_core::ids::CellId;
-use azulejos_core::message::{DropReason, Message, MessageDeliveryStatus, MessageOutcome};
+use azulejos_core::message::{Message, MessageOutcome};
 
 /// Trait for the messaging layer.
 ///

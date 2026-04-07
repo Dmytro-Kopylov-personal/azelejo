@@ -1,6 +1,6 @@
-use azulejos_core::error::{AzulejosError, Result};
+use azulejos_core::error::Result;
 use azulejos_core::ids::{CellId, ContentDigest, TransitionId};
-use azulejos_core::state::{CellState, StatePatch, StateRevision, StateValue};
+use azulejos_core::state::{CellState, StatePatch, StateRevision};
 use std::collections::BTreeMap;
 use tracing::debug;
 

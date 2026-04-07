@@ -1,5 +1,5 @@
 use azulejos_core::error::Result;
-use azulejos_core::ids::{CellId, ContentDigest, TransitionId};
+use azulejos_core::ids::{CellId, TransitionId};
 use azulejos_core::state::{CellState, StatePatch, StateRevision};
 
 /// Trait for the cell state persistence layer.
@@ -27,3 +27,8 @@ pub trait StateStore: Send + Sync {
 }
 
 pub mod sqlite;
+pub mod in_memory;
+pub mod cell_registry;
+
+pub use cell_registry::{CellRegistry, InMemoryCellRegistry};
+pub use in_memory::InMemoryStateStore;

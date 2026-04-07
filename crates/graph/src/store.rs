@@ -13,7 +13,7 @@ impl crate::GraphStore for SqlitePetgraphStore {
         Ok(())
     }
 
-    async fn add_edge(&self, from: CellId, to: CellId, kind: EdgeKind) -> Result<EdgeId> {
+    async fn add_edge(&self, from: CellId, to: CellId, _kind: EdgeKind) -> Result<EdgeId> {
         debug!(from = %from, to = %to, "adding graph edge (stub)");
         Ok(EdgeId::new())
     }
