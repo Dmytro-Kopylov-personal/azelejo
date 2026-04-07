@@ -161,7 +161,9 @@ impl CellRegistry for SqliteCellRegistry {
         let status = serde_json::to_string(&cell.status)?;
 
         conn.execute(
-            "INSERT OR IGNORE INTO cells (id, module_id, policy_json, role, status) \
+            // Idempotent upsert: registering the same cell_id twice (e.g. on retry after
+            // a partial failure) overwrites with the latest data rather than silently ignoring.
+            "INSERT OR REPLACE INTO cells (id, module_id, policy_json, role, status) \
              VALUES (?, ?, ?, ?, ?)",
             rusqlite::params![&id, &module_id, &policy_json, &role, &status],
         )

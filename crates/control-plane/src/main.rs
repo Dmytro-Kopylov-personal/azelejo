@@ -13,6 +13,7 @@ async fn main() -> anyhow::Result<()> {
     let db_path = std::env::var("AZULEJOS_DB").unwrap_or_else(|_| "azulejos.db".to_string());
     let conn = rusqlite::Connection::open(&db_path)?;
     state_store::schema::apply_schema(&conn)?;
+    info!(db_path = %db_path, "database opened and schema applied");
     let conn = Arc::new(std::sync::Mutex::new(conn));
 
     let state = Arc::new(control_plane::state::AppState {

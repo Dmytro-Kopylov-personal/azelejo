@@ -7,6 +7,21 @@ use std::sync::{Arc, Mutex};
 use tracing::debug;
 use uuid::Uuid;
 
+// ── Integer helpers ──────────────────────────────────────────────────────────
+
+/// Convert a SQLite i64 revision to our u64. Negative values indicate DB
+/// corruption; we surface them as a storage error rather than wrapping silently.
+fn rev_from_db(v: i64) -> Result<u64> {
+    u64::try_from(v).map_err(|_| AzulejosError::Storage(format!("negative revision {v} in DB")))
+}
+
+/// Convert a u64 revision for storage in SQLite (i64). Revisions above
+/// i64::MAX (9.2×10¹⁸ commits) are an internal error, not a user error.
+fn rev_to_db(v: u64) -> Result<i64> {
+    i64::try_from(v)
+        .map_err(|_| AzulejosError::Internal(format!("revision {v} exceeds i64::MAX")))
+}
+
 /// SQLite-backed state store.
 ///
 /// The `rusqlite::Connection` is wrapped in `Arc<Mutex<…>>` because rusqlite
@@ -106,7 +121,10 @@ fn apply_op_db(tx: &rusqlite::Transaction<'_>, cell_id: &str, op: &PatchOp) -> R
                     )))
                 }
             };
-            let new_val = serde_json::to_string(&StateValue::Int(current + delta))?;
+            let new_int = current.checked_add(*delta).ok_or_else(|| {
+                AzulejosError::Internal(format!("Increment overflow on key '{key}'"))
+            })?;
+            let new_val = serde_json::to_string(&StateValue::Int(new_int))?;
             tx.execute(
                 "INSERT OR REPLACE INTO state_kv (cell_id, key, value_json) VALUES (?, ?, ?)",
                 rusqlite::params![cell_id, key, &new_val],
@@ -156,21 +174,24 @@ impl crate::StateStore for SqliteStateStore {
                 [&cid],
                 |row| row.get::<_, i64>(0),
             )
-            .map_err(|e| AzulejosError::Storage(e.to_string()))? as u64;
+            .map_err(|e| AzulejosError::Storage(e.to_string()))
+            .and_then(rev_from_db)?;
 
         let (updated_by, updated_at) = if revision > 0 {
             let (tid_str, committed_at): (String, String) = conn
                 .query_row(
                     "SELECT transition_id, committed_at \
                      FROM state_revisions WHERE cell_id = ? AND revision = ?",
-                    rusqlite::params![&cid, revision as i64],
+                    rusqlite::params![&cid, rev_to_db(revision)?],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .map_err(|e| AzulejosError::Storage(e.to_string()))?;
             let tid = parse_transition_id(&tid_str)?;
             let ts = chrono::DateTime::parse_from_rfc3339(&committed_at)
                 .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
+                .map_err(|e| AzulejosError::Storage(format!(
+                    "invalid timestamp '{committed_at}' in state_revisions: {e}"
+                )))?;
             (tid, ts)
         } else {
             (TransitionId::new(), Utc::now())
@@ -213,7 +234,8 @@ impl crate::StateStore for SqliteStateStore {
                 [&cid],
                 |row| row.get::<_, i64>(0),
             )
-            .map_err(|e| AzulejosError::Storage(e.to_string()))? as u64;
+            .map_err(|e| AzulejosError::Storage(e.to_string()))
+            .and_then(rev_from_db)?;
 
         if current_rev != expected_revision {
             // tx is dropped here, auto-rolling back.
@@ -243,13 +265,13 @@ impl crate::StateStore for SqliteStateStore {
         let now = Utc::now().to_rfc3339();
         let tid_str = transition_id.0.to_string();
 
-        tx.execute(
+                tx.execute(
             "INSERT INTO state_revisions \
              (cell_id, revision, transition_id, patch_json, digest_before, digest_after, committed_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?)",
             rusqlite::params![
                 &cid,
-                new_revision as i64,
+                rev_to_db(new_revision)?,
                 &tid_str,
                 &patch_json,
                 &digest_before.0,
@@ -308,7 +330,7 @@ impl crate::StateStore for SqliteStateStore {
 
             revisions.push(StateRevision {
                 cell_id: cell_id.clone(),
-                revision: revision as u64,
+                revision: rev_from_db(revision)?,
                 patch,
                 transition_id,
                 digest_before: ContentDigest(digest_before),
