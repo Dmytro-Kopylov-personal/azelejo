@@ -1,4 +1,4 @@
-use crate::ids::{CellId, TransitionId};
+use crate::ids::{CellId, ContentDigest, ModuleId, TraceId, TransitionId};
 use crate::message::Message;
 use crate::policy::Policy;
 use crate::state::{CellState, StatePatch};
@@ -43,6 +43,8 @@ pub struct ExecutionContext {
 pub struct TransitionResult {
     pub transition_id: TransitionId,
     pub cell_id: CellId,
+    pub module_id: ModuleId,
+    pub trace_id: TraceId,
     /// Proposed state change. The runtime applies this after validation.
     pub state_patch: StatePatch,
     /// Messages the cell wants to emit. Validated against graph+policy before delivery.
@@ -50,6 +52,14 @@ pub struct TransitionResult {
     pub status: TransitionStatus,
     pub logs: Vec<LogEntry>,
     pub duration_ns: u64,
+    /// Digest of state before this transition ran.
+    /// Set by the runtime from `TransitionInput.state.digest`.
+    pub state_before_digest: ContentDigest,
+    /// Digest of state after this transition committed.
+    /// Initialised to `state_before_digest` by the runtime (correct for non-Ok
+    /// transitions where state is unchanged); the control-plane handler updates
+    /// this to the real post-commit digest after a successful state commit.
+    pub state_after_digest: ContentDigest,
 }
 
 /// The outcome status of a transition execution.

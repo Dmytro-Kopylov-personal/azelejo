@@ -13,6 +13,7 @@ async fn main() -> anyhow::Result<()> {
     let db_path = std::env::var("AZULEJOS_DB").unwrap_or_else(|_| "azulejos.db".to_string());
     let conn = rusqlite::Connection::open(&db_path)?;
     state_store::schema::apply_schema(&conn)?;
+    audit::schema::apply_schema(&conn)?;
     info!(db_path = %db_path, "database opened and schema applied");
     let conn = Arc::new(std::sync::Mutex::new(conn));
 
@@ -23,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
         cell_registry: Arc::new(state_store::SqliteCellRegistry::new(Arc::clone(&conn))),
         graph:         Arc::new(graph::store::SqlitePetgraphStore),
         messaging:     Arc::new(messaging::mailbox::InProcessMessaging),
-        audit:         Arc::new(audit::sqlite::SqliteAuditLog),
+        audit:         Arc::new(audit::sqlite::SqliteAuditLog::new(Arc::clone(&conn))),
     });
 
     let app = control_plane::router::build(state);

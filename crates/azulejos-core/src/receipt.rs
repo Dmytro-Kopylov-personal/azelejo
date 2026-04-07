@@ -1,5 +1,6 @@
 use crate::ids::{CellId, ContentDigest, ModuleId, TransitionId};
 use crate::message::MessageOutcome;
+use crate::transition::TransitionStatus;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +23,7 @@ pub struct Receipt {
     pub state_after_digest: ContentDigest,
     /// Digest of the full `TransitionResult.emitted` — what the cell declared.
     pub output_digest: ContentDigest,
+    pub status: TransitionStatus,
     /// Actual delivery outcome per emitted message.
     pub message_outcomes: Vec<MessageOutcome>,
     pub timestamp: DateTime<Utc>,
