@@ -29,6 +29,10 @@ pub fn apply_schema(conn: &rusqlite::Connection) -> Result<()> {
             status              TEXT NOT NULL,
             timestamp           TEXT NOT NULL
         );
+
+        CREATE INDEX IF NOT EXISTS idx_audit_trace   ON audit_records(trace_id);
+        CREATE INDEX IF NOT EXISTS idx_audit_cell    ON audit_records(cell_id);
+        CREATE INDEX IF NOT EXISTS idx_receipts_cell ON receipts(cell_id);
         ",
     )
     .map_err(|e| AzulejosError::Storage(e.to_string()))
