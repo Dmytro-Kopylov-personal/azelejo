@@ -791,10 +791,23 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 name = "hello-cell"
 version = "0.1.0"
 dependencies = [
+ "audit",
+ "axum",
  "azulejos-core",
+ "base64 0.22.1",
+ "control-plane",
+ "graph",
+ "http-body-util",
+ "messaging",
+ "runtime",
+ "rusqlite",
+ "serde_json",
+ "state-store",
  "tokio",
+ "tower 0.4.13",
  "tracing",
  "tracing-subscriber",
+ "wat",
 ]
 
 [[package]]
@@ -1278,10 +1291,23 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 name = "ping-pong"
 version = "0.1.0"
 dependencies = [
+ "audit",
+ "axum",
  "azulejos-core",
+ "base64 0.22.1",
+ "control-plane",
+ "graph",
+ "http-body-util",
+ "messaging",
+ "runtime",
+ "rusqlite",
+ "serde_json",
+ "state-store",
  "tokio",
+ "tower 0.4.13",
  "tracing",
  "tracing-subscriber",
+ "wat",
 ]
 
 [[package]]
@@ -1654,10 +1680,23 @@ checksum = "826167069c09b99d56f31e9ae5c99049e932a98c9dc2dac47645b08dbbf76ba7"
 name = "small-swarm"
 version = "0.1.0"
 dependencies = [
+ "audit",
+ "axum",
  "azulejos-core",
+ "base64 0.22.1",
+ "control-plane",
+ "graph",
+ "http-body-util",
+ "messaging",
+ "runtime",
+ "rusqlite",
+ "serde_json",
+ "state-store",
  "tokio",
+ "tower 0.4.13",
  "tracing",
  "tracing-subscriber",
+ "wat",
 ]
 
 [[package]]
