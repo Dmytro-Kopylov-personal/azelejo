@@ -63,7 +63,7 @@ fn test_wasm_bytes() -> Vec<u8> {
 /// Every call returns an independent instance — tests never share state.
 fn make_app() -> axum::Router {
     let state = Arc::new(AppState {
-        runtime:       Arc::new(WasmtimeEngine::new()),
+        runtime:       Arc::new(WasmtimeEngine::new().unwrap()),
         state_store:   Arc::new(InMemoryStateStore::new()),
         module_store:  Arc::new(InMemoryModuleStore::new()),
         cell_registry: Arc::new(InMemoryCellRegistry::new()),
@@ -102,7 +102,7 @@ async fn post_module(app: &axum::Router, wasm: Vec<u8>) -> (StatusCode, serde_js
 async fn post_cell(app: &axum::Router, module_id: &str) -> (StatusCode, serde_json::Value) {
     let req = CreateCellRequest {
         module_id: ModuleId(module_id.to_string()),
-        policy:    Policy::default_worker(),
+        policy:    Policy::default_worker().unwrap(),
         role:      NodeRole::Worker,
         initial_state: None,
     };

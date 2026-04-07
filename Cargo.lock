@@ -274,6 +274,7 @@ dependencies = [
 name = "control-plane"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "audit",
  "axum",
  "azulejos-core",

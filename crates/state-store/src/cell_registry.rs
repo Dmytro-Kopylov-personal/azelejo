@@ -23,6 +23,13 @@ pub trait CellRegistry: Send + Sync {
 
     /// Update the lifecycle status of a cell in place.
     async fn update_status(&self, id: &CellId, status: CellStatus) -> Result<()>;
+
+    /// Atomically check that the cell is `Idle` and set it to `Running`.
+    ///
+    /// Returns `Ok(())` if the claim succeeded, or an error if the cell is not
+    /// idle (status conflict) or not found. This prevents the TOCTOU race where
+    /// two concurrent invoke requests both observe `Idle` before either sets `Running`.
+    async fn try_claim_running(&self, id: &CellId) -> Result<()>;
 }
 
 /// In-memory `CellRegistry` backed by a `RwLock<HashMap>`.
@@ -74,6 +81,20 @@ impl CellRegistry for InMemoryCellRegistry {
                 Ok(())
             }
             None => Err(AzulejosError::CellNotFound(id.to_string())),
+        }
+    }
+
+    async fn try_claim_running(&self, id: &CellId) -> Result<()> {
+        let mut map = self.cells.write().await;
+        match map.get_mut(id) {
+            None => Err(AzulejosError::CellNotFound(id.to_string())),
+            Some(cell) if cell.status != CellStatus::Idle => {
+                Err(AzulejosError::CellNotIdle(format!("{:?}", cell.status)))
+            }
+            Some(cell) => {
+                cell.status = CellStatus::Running;
+                Ok(())
+            }
         }
     }
 }

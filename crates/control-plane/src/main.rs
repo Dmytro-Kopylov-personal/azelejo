@@ -3,7 +3,7 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
-async fn main() {
+async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
@@ -11,7 +11,7 @@ async fn main() {
     info!("starting azulejos control plane");
 
     let state = Arc::new(control_plane::state::AppState {
-        runtime:        Arc::new(runtime::engine::WasmtimeEngine::new()),
+        runtime:        Arc::new(runtime::engine::WasmtimeEngine::new()?),
         state_store:    Arc::new(state_store::InMemoryStateStore::new()),
         module_store:   Arc::new(runtime::module_store::InMemoryModuleStore::new()),
         cell_registry:  Arc::new(state_store::InMemoryCellRegistry::new()),
@@ -24,6 +24,7 @@ async fn main() {
     let addr = "0.0.0.0:3000";
     info!("listening on {}", addr);
 
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
 }
