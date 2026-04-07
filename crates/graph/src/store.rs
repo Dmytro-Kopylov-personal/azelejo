@@ -159,6 +159,34 @@ impl crate::GraphStore for SqlitePetgraphStore {
 
         {
             let conn = self.conn.lock().map_err(conn_err)?;
+
+            // Validate both nodes exist before inserting.
+            let from_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM graph_nodes WHERE cell_id = ?1",
+                    params![from_str],
+                    |row| row.get(0),
+                )
+                .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+            if from_count == 0 {
+                return Err(AzulejosError::CellNotFound(format!(
+                    "from cell {from_str} is not a registered graph node"
+                )));
+            }
+
+            let to_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM graph_nodes WHERE cell_id = ?1",
+                    params![to_str],
+                    |row| row.get(0),
+                )
+                .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+            if to_count == 0 {
+                return Err(AzulejosError::CellNotFound(format!(
+                    "to cell {to_str} is not a registered graph node"
+                )));
+            }
+
             conn.execute(
                 "INSERT INTO graph_edges (id, from_cell, to_cell, kind_json, active) \
                  VALUES (?1, ?2, ?3, ?4, 1)",
