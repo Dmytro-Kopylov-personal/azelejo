@@ -1,10 +1,10 @@
 use axum::{
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
 use std::sync::Arc;
 
-use crate::handlers::{cells, modules};
+use crate::handlers::{cells, graph, modules};
 use crate::state::AppState;
 
 /// Build the axum router with all API routes wired to real handlers.
@@ -20,16 +20,17 @@ pub fn build(state: Arc<AppState>) -> Router {
         )
         .route("/cells/:id", get(cells::get_cell))
         .route("/cells/:id/invoke", post(cells::invoke_cell))
+        // Graph
+        .route(
+            "/graph/edges",
+            get(graph::list_edges).post(graph::add_edge),
+        )
+        .route("/graph/edges/:id", delete(graph::delete_edge))
+        .route("/graph/cells/:id/neighbors", get(graph::get_neighbors))
         // Stub routes for future milestones
         .route("/cells/:id/state", get(not_implemented))
         .route("/cells/:id/state/history", get(not_implemented))
         .route("/cells/:id/mailbox", get(not_implemented))
-        .route(
-            "/graph/edges",
-            get(not_implemented).post(not_implemented),
-        )
-        .route("/graph/edges/:id", axum::routing::delete(not_implemented))
-        .route("/graph/cells/:id/neighbors", get(not_implemented))
         .route("/messages", post(not_implemented))
         .route("/transitions/:id", get(not_implemented))
         .route("/transitions/:id/receipt", get(not_implemented))

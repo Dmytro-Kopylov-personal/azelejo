@@ -1,25 +1,212 @@
-use azulejos_core::error::Result;
-use azulejos_core::graph::{Edge, EdgeKind, NodeRole};
+use azulejos_core::error::{AzulejosError, Result};
+use azulejos_core::graph::{Edge, EdgeDirection, EdgeKind, NodeRole};
 use azulejos_core::ids::{CellId, ChannelId, EdgeId};
+use petgraph::stable_graph::{EdgeIndex, NodeIndex, StableDiGraph};
+use rusqlite::params;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
 use tracing::debug;
+use uuid::Uuid;
 
-/// SQLite + petgraph-backed graph store. Full implementation in M4.
-pub struct SqlitePetgraphStore;
+// ── Helper parsers ────────────────────────────────────────────────────────────
+
+fn parse_cell_id(s: &str) -> Result<CellId> {
+    Uuid::parse_str(s)
+        .map(CellId)
+        .map_err(|e| AzulejosError::Storage(format!("invalid cell_id UUID '{s}': {e}")))
+}
+
+fn parse_edge_id(s: &str) -> Result<EdgeId> {
+    Uuid::parse_str(s)
+        .map(EdgeId)
+        .map_err(|e| AzulejosError::Storage(format!("invalid edge_id UUID '{s}': {e}")))
+}
+
+fn conn_err(e: impl std::fmt::Display) -> AzulejosError {
+    AzulejosError::Storage(format!("conn lock poisoned: {e}"))
+}
+
+fn lock_err(label: &str, e: impl std::fmt::Display) -> AzulejosError {
+    AzulejosError::Storage(format!("{label} lock poisoned: {e}"))
+}
+
+// ── SqlitePetgraphStore ───────────────────────────────────────────────────────
+
+/// SQLite-backed graph store with an in-memory petgraph index for fast traversal.
+///
+/// SQLite is the durable source of truth; the petgraph `StableDiGraph` is rebuilt
+/// from SQLite at construction and kept in sync with every write.
+///
+/// `StableDiGraph` is used (rather than `DiGraph`) so that `remove_edge` does not
+/// invalidate the edge indices of other edges — this keeps `edge_index` correct.
+pub struct SqlitePetgraphStore {
+    conn: Arc<Mutex<rusqlite::Connection>>,
+    graph: Arc<RwLock<StableDiGraph<CellId, EdgeId>>>,
+    /// CellId → petgraph NodeIndex (O(1) lookup).
+    node_index: Arc<RwLock<HashMap<CellId, NodeIndex>>>,
+    /// EdgeId → petgraph EdgeIndex (O(1) lookup for removal).
+    edge_index: Arc<RwLock<HashMap<EdgeId, EdgeIndex>>>,
+}
+
+impl SqlitePetgraphStore {
+    pub fn new(conn: Arc<Mutex<rusqlite::Connection>>) -> Result<Self> {
+        let store = Self {
+            conn,
+            graph: Arc::new(RwLock::new(StableDiGraph::new())),
+            node_index: Arc::new(RwLock::new(HashMap::new())),
+            edge_index: Arc::new(RwLock::new(HashMap::new())),
+        };
+        store.rebuild_from_db()?;
+        Ok(store)
+    }
+
+    /// Reads all nodes and active edges from SQLite and populates the in-memory graph.
+    fn rebuild_from_db(&self) -> Result<()> {
+        // Phase 1: read from DB under conn lock, then release it.
+        let (node_rows, edge_rows) = {
+            let conn = self.conn.lock().map_err(conn_err)?;
+
+            let node_rows: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT cell_id FROM graph_nodes")
+                    .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |row| row.get(0))
+                    .map_err(|e| AzulejosError::Storage(e.to_string()))?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+                rows
+            };
+
+            let edge_rows: Vec<(String, String, String)> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, from_cell, to_cell FROM graph_edges WHERE active=1",
+                    )
+                    .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .map_err(|e| AzulejosError::Storage(e.to_string()))?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+                rows
+            };
+
+            (node_rows, edge_rows)
+        };
+
+        // Phase 2: populate in-memory graph (conn lock already released).
+        let mut graph = self.graph.write().map_err(|e| lock_err("graph", e))?;
+        let mut node_index = self.node_index.write().map_err(|e| lock_err("node_index", e))?;
+        let mut edge_index = self.edge_index.write().map_err(|e| lock_err("edge_index", e))?;
+
+        for cell_id_str in node_rows {
+            let cell_id = parse_cell_id(&cell_id_str)?;
+            let idx = graph.add_node(cell_id.clone());
+            node_index.insert(cell_id, idx);
+        }
+
+        for (edge_id_str, from_str, to_str) in edge_rows {
+            let edge_id = parse_edge_id(&edge_id_str)?;
+            let from = parse_cell_id(&from_str)?;
+            let to = parse_cell_id(&to_str)?;
+
+            if let (Some(&from_idx), Some(&to_idx)) =
+                (node_index.get(&from), node_index.get(&to))
+            {
+                let eidx = graph.add_edge(from_idx, to_idx, edge_id.clone());
+                edge_index.insert(edge_id, eidx);
+            }
+        }
+
+        Ok(())
+    }
+}
 
 #[async_trait::async_trait]
 impl crate::GraphStore for SqlitePetgraphStore {
-    async fn add_node(&self, cell_id: CellId, role: NodeRole) -> Result<()> {
-        debug!(cell_id = %cell_id, ?role, "adding graph node (stub)");
+    async fn add_node(&self, cell_id: &CellId, role: NodeRole) -> Result<()> {
+        let role_json = serde_json::to_string(&role)?;
+        let cell_id_str = cell_id.0.to_string();
+
+        {
+            let conn = self.conn.lock().map_err(conn_err)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO graph_nodes (cell_id, role) VALUES (?1, ?2)",
+                params![cell_id_str, role_json],
+            )
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+        }
+
+        // Mirror into petgraph if not already present.
+        let mut graph = self.graph.write().map_err(|e| lock_err("graph", e))?;
+        let mut node_index = self.node_index.write().map_err(|e| lock_err("node_index", e))?;
+        if !node_index.contains_key(cell_id) {
+            let idx = graph.add_node(cell_id.clone());
+            node_index.insert(cell_id.clone(), idx);
+        }
+
+        debug!(cell_id = %cell_id, "graph node added");
         Ok(())
     }
 
-    async fn add_edge(&self, from: CellId, to: CellId, _kind: EdgeKind) -> Result<EdgeId> {
-        debug!(from = %from, to = %to, "adding graph edge (stub)");
-        Ok(EdgeId::new())
+    async fn add_edge(&self, from: CellId, to: CellId, kind: EdgeKind) -> Result<EdgeId> {
+        let edge_id = EdgeId::new();
+        let kind_json = serde_json::to_string(&kind)?;
+        let edge_id_str = edge_id.0.to_string();
+        let from_str = from.0.to_string();
+        let to_str = to.0.to_string();
+
+        {
+            let conn = self.conn.lock().map_err(conn_err)?;
+            conn.execute(
+                "INSERT INTO graph_edges (id, from_cell, to_cell, kind_json, active) \
+                 VALUES (?1, ?2, ?3, ?4, 1)",
+                params![edge_id_str, from_str, to_str, kind_json],
+            )
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+        }
+
+        // Mirror into petgraph.
+        let mut graph = self.graph.write().map_err(|e| lock_err("graph", e))?;
+        let node_index = self.node_index.read().map_err(|e| lock_err("node_index", e))?;
+        let mut edge_index = self.edge_index.write().map_err(|e| lock_err("edge_index", e))?;
+        if let (Some(&from_idx), Some(&to_idx)) =
+            (node_index.get(&from), node_index.get(&to))
+        {
+            let eidx = graph.add_edge(from_idx, to_idx, edge_id.clone());
+            edge_index.insert(edge_id.clone(), eidx);
+        }
+
+        debug!(edge_id = ?edge_id, from = %from, to = %to, "graph edge added");
+        Ok(edge_id)
     }
 
     async fn remove_edge(&self, edge_id: &EdgeId) -> Result<()> {
-        debug!(?edge_id, "removing graph edge (stub)");
+        let edge_id_str = edge_id.0.to_string();
+
+        {
+            let conn = self.conn.lock().map_err(conn_err)?;
+            let updated = conn
+                .execute(
+                    "UPDATE graph_edges SET active=0 WHERE id=?1",
+                    params![edge_id_str],
+                )
+                .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+            if updated == 0 {
+                return Err(AzulejosError::EdgeNotFound(edge_id_str));
+            }
+        }
+
+        // Remove from petgraph; StableDiGraph leaves other indices intact.
+        let mut graph = self.graph.write().map_err(|e| lock_err("graph", e))?;
+        let mut edge_index = self.edge_index.write().map_err(|e| lock_err("edge_index", e))?;
+        if let Some(eidx) = edge_index.remove(edge_id) {
+            graph.remove_edge(eidx);
+        }
+
+        debug!(edge_id = ?edge_id, "graph edge removed");
         Ok(())
     }
 
@@ -29,12 +216,146 @@ impl crate::GraphStore for SqlitePetgraphStore {
         to: &CellId,
         channel: &ChannelId,
     ) -> Result<bool> {
-        debug!(from = %from, to = %to, channel = %channel.0, "validating route (stub → deny all)");
+        let from_str = from.0.to_string();
+        let to_str = to.0.to_string();
+
+        let conn = self.conn.lock().map_err(conn_err)?;
+
+        // Fetch both direct (from→to) and reverse (to→from) edges so we can
+        // honour Bidirectional edges for the reverse direction.
+        let mut stmt = conn
+            .prepare(
+                "SELECT kind_json, from_cell FROM graph_edges \
+                 WHERE ((from_cell=?1 AND to_cell=?2) \
+                     OR (from_cell=?2 AND to_cell=?1)) \
+                 AND active=1",
+            )
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![from_str, to_str], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        for (kind_json, edge_from_str) in rows {
+            let kind: EdgeKind = serde_json::from_str(&kind_json)?;
+            let is_direct = edge_from_str == from_str;
+
+            if let EdgeKind::MessageChannel { channels, direction } = kind {
+                if is_direct && channels.contains(channel) {
+                    return Ok(true);
+                }
+                // Reverse edge is valid only if Bidirectional.
+                if !is_direct
+                    && direction == EdgeDirection::Bidirectional
+                    && channels.contains(channel)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+
         Ok(false)
     }
 
     async fn get_neighbors(&self, cell_id: &CellId) -> Result<Vec<Edge>> {
-        debug!(cell_id = %cell_id, "getting neighbors (stub)");
+        let cell_id_str = cell_id.0.to_string();
+        let conn = self.conn.lock().map_err(conn_err)?;
+        query_edges(
+            &conn,
+            "SELECT id, from_cell, to_cell, kind_json FROM graph_edges \
+             WHERE (from_cell=?1 OR to_cell=?1) AND active=1",
+            params![cell_id_str],
+        )
+    }
+
+    async fn list_edges(&self) -> Result<Vec<Edge>> {
+        let conn = self.conn.lock().map_err(conn_err)?;
+        query_edges(
+            &conn,
+            "SELECT id, from_cell, to_cell, kind_json FROM graph_edges WHERE active=1",
+            params![],
+        )
+    }
+}
+
+/// Execute a parameterised SELECT and return a `Vec<Edge>`.
+fn query_edges(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Edge>> {
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+    let edges = stmt
+        .query_map(params, |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| AzulejosError::Storage(e.to_string()))?
+        .map(|row| -> Result<Edge> {
+            let (id_str, from_str, to_str, kind_json) =
+                row.map_err(|e| AzulejosError::Storage(e.to_string()))?;
+            Ok(Edge {
+                id: parse_edge_id(&id_str)?,
+                from: parse_cell_id(&from_str)?,
+                to: parse_cell_id(&to_str)?,
+                kind: serde_json::from_str(&kind_json)?,
+                active: true,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(edges)
+}
+
+// ── InMemoryGraphStore ────────────────────────────────────────────────────────
+
+/// No-op graph store for integration tests that don't exercise graph functionality.
+pub struct InMemoryGraphStore;
+
+#[async_trait::async_trait]
+impl crate::GraphStore for InMemoryGraphStore {
+    async fn add_node(&self, cell_id: &CellId, role: NodeRole) -> Result<()> {
+        debug!(cell_id = %cell_id, ?role, "add_node (no-op)");
+        Ok(())
+    }
+
+    async fn add_edge(&self, from: CellId, to: CellId, _kind: EdgeKind) -> Result<EdgeId> {
+        debug!(from = %from, to = %to, "add_edge (no-op)");
+        Ok(EdgeId::new())
+    }
+
+    async fn remove_edge(&self, edge_id: &EdgeId) -> Result<()> {
+        debug!(?edge_id, "remove_edge (no-op)");
+        Ok(())
+    }
+
+    async fn validate_message_route(
+        &self,
+        from: &CellId,
+        to: &CellId,
+        channel: &ChannelId,
+    ) -> Result<bool> {
+        debug!(from = %from, to = %to, channel = %channel.0, "validate_message_route (no-op → deny)");
+        Ok(false)
+    }
+
+    async fn get_neighbors(&self, cell_id: &CellId) -> Result<Vec<Edge>> {
+        debug!(cell_id = %cell_id, "get_neighbors (no-op)");
+        Ok(vec![])
+    }
+
+    async fn list_edges(&self) -> Result<Vec<Edge>> {
+        debug!("list_edges (no-op)");
         Ok(vec![])
     }
 }
+

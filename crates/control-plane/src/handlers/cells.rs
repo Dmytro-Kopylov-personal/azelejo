@@ -51,6 +51,7 @@ pub async fn create_cell(
     }
 
     let cell_id = CellId::new();
+    let cell_role = req.role.clone();
     let cell = Cell {
         id: cell_id.clone(),
         module_id: req.module_id,
@@ -62,6 +63,13 @@ pub async fn create_cell(
     state
         .cell_registry
         .register(cell)
+        .await
+        .map_err(ApiError::from)?;
+
+    // Register the cell as a node in the graph topology.
+    state
+        .graph
+        .add_node(&cell_id, cell_role)
         .await
         .map_err(ApiError::from)?;
 

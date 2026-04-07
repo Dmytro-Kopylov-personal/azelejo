@@ -13,7 +13,7 @@ use axum::http::{Request, StatusCode};
 use audit::memory::InMemoryAuditLog;
 use azulejos_core::{CreateCellRequest, ModuleId, NodeRole, Policy};
 use control_plane::{router, state::AppState};
-use graph::store::SqlitePetgraphStore;
+use graph::store::InMemoryGraphStore;
 use http_body_util::BodyExt;
 use messaging::mailbox::InProcessMessaging;
 use runtime::{engine::WasmtimeEngine, module_store::InMemoryModuleStore};
@@ -70,7 +70,7 @@ fn make_app_with_audit() -> (axum::Router, Arc<InMemoryAuditLog>) {
         state_store:   Arc::new(InMemoryStateStore::new()),
         module_store:  Arc::new(InMemoryModuleStore::new()),
         cell_registry: Arc::new(InMemoryCellRegistry::new()),
-        graph:         Arc::new(SqlitePetgraphStore),
+        graph:         Arc::new(InMemoryGraphStore),
         messaging:     Arc::new(InProcessMessaging),
         audit:         Arc::clone(&audit) as Arc<dyn audit::AuditLog>,
     });

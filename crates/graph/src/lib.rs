@@ -9,7 +9,9 @@ use azulejos_core::ids::{CellId, ChannelId, EdgeId};
 /// Default deny: no edge = no interaction.
 #[async_trait::async_trait]
 pub trait GraphStore: Send + Sync {
-    async fn add_node(&self, cell_id: CellId, role: NodeRole) -> Result<()>;
+    /// Register a cell as a node in the graph.
+    async fn add_node(&self, cell_id: &CellId, role: NodeRole) -> Result<()>;
+    /// Add a directed edge between two cells. Returns the new EdgeId.
     async fn add_edge(&self, from: CellId, to: CellId, kind: EdgeKind) -> Result<EdgeId>;
     /// Soft-deletes the edge (marks inactive). Does not hard-delete.
     async fn remove_edge(&self, edge_id: &EdgeId) -> Result<()>;
@@ -21,7 +23,11 @@ pub trait GraphStore: Send + Sync {
         to: &CellId,
         channel: &ChannelId,
     ) -> Result<bool>;
+    /// All active outgoing and incoming edges for a cell.
     async fn get_neighbors(&self, cell_id: &CellId) -> Result<Vec<Edge>>;
+    /// All active edges in the graph.
+    async fn list_edges(&self) -> Result<Vec<Edge>>;
 }
 
+pub mod schema;
 pub mod store;

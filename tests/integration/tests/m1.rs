@@ -12,7 +12,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use azulejos_core::{CreateCellRequest, ModuleId, NodeRole, Policy};
 use control_plane::{router, state::AppState};
-use graph::store::SqlitePetgraphStore;
+use graph::store::InMemoryGraphStore;
 use http_body_util::BodyExt;
 use messaging::mailbox::InProcessMessaging;
 use audit::sqlite::SqliteAuditLog;
@@ -74,7 +74,7 @@ fn make_app() -> axum::Router {
         state_store:   Arc::new(InMemoryStateStore::new()),
         module_store:  Arc::new(InMemoryModuleStore::new()),
         cell_registry: Arc::new(InMemoryCellRegistry::new()),
-        graph:         Arc::new(SqlitePetgraphStore),
+        graph:         Arc::new(InMemoryGraphStore),
         messaging:     Arc::new(InProcessMessaging),
         audit:         Arc::new(SqliteAuditLog::new(audit_conn)),
     });

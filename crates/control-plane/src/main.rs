@@ -14,6 +14,7 @@ async fn main() -> anyhow::Result<()> {
     let conn = rusqlite::Connection::open(&db_path)?;
     state_store::schema::apply_schema(&conn)?;
     audit::schema::apply_schema(&conn)?;
+    graph::schema::apply_schema(&conn)?;
     info!(db_path = %db_path, "database opened and schema applied");
     let conn = Arc::new(std::sync::Mutex::new(conn));
 
@@ -22,7 +23,7 @@ async fn main() -> anyhow::Result<()> {
         state_store:   Arc::new(state_store::SqliteStateStore::new(Arc::clone(&conn))),
         module_store:  Arc::new(runtime::module_store::InMemoryModuleStore::new()),
         cell_registry: Arc::new(state_store::SqliteCellRegistry::new(Arc::clone(&conn))),
-        graph:         Arc::new(graph::store::SqlitePetgraphStore),
+        graph:         Arc::new(graph::store::SqlitePetgraphStore::new(Arc::clone(&conn))?),
         messaging:     Arc::new(messaging::mailbox::InProcessMessaging),
         audit:         Arc::new(audit::sqlite::SqliteAuditLog::new(Arc::clone(&conn))),
     });
