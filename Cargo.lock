@@ -285,6 +285,7 @@ dependencies = [
  "messaging",
  "policy",
  "runtime",
+ "rusqlite",
  "serde",
  "serde_json",
  "state-store",
@@ -1692,6 +1693,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

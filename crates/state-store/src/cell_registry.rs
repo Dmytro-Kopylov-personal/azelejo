@@ -4,6 +4,7 @@ use azulejos_core::ids::CellId;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use uuid::Uuid;
 
 /// Registry of deployed cells, keyed by `CellId`.
 ///
@@ -96,5 +97,202 @@ impl CellRegistry for InMemoryCellRegistry {
                 Ok(())
             }
         }
+    }
+}
+
+// ── SQLite-backed registry ────────────────────────────────────────────────────
+
+/// SQLite-backed `CellRegistry`.
+///
+/// Uses `BEGIN IMMEDIATE` in `try_claim_running` to obtain an exclusive write
+/// lock before the check-and-set, which is the SQLite equivalent of the
+/// `RwLock` write-lock atomic compare-and-swap used by the in-memory version.
+pub struct SqliteCellRegistry {
+    conn: Arc<std::sync::Mutex<rusqlite::Connection>>,
+}
+
+impl SqliteCellRegistry {
+    pub fn new(conn: Arc<std::sync::Mutex<rusqlite::Connection>>) -> Self {
+        Self { conn }
+    }
+}
+
+// ── private helpers ───────────────────────────────────────────────────────────
+
+fn cid_str(id: &CellId) -> String {
+    id.0.to_string()
+}
+
+fn parse_cid(s: &str) -> Result<CellId> {
+    Uuid::parse_str(s)
+        .map(CellId)
+        .map_err(|e| AzulejosError::Storage(format!("invalid cell_id '{s}': {e}")))
+}
+
+fn deserialize_cell(
+    id: &str,
+    module_id_json: &str,
+    policy_json: &str,
+    role_json: &str,
+    status_json: &str,
+) -> Result<Cell> {
+    Ok(Cell {
+        id: parse_cid(id)?,
+        module_id: serde_json::from_str(module_id_json)?,
+        policy: serde_json::from_str(policy_json)?,
+        role: serde_json::from_str(role_json)?,
+        status: serde_json::from_str(status_json)?,
+    })
+}
+
+// ── trait impl ────────────────────────────────────────────────────────────────
+
+#[async_trait::async_trait]
+impl CellRegistry for SqliteCellRegistry {
+    async fn register(&self, cell: Cell) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
+        let id = cid_str(&cell.id);
+        let module_id = serde_json::to_string(&cell.module_id)?;
+        let policy_json = serde_json::to_string(&cell.policy)?;
+        let role = serde_json::to_string(&cell.role)?;
+        let status = serde_json::to_string(&cell.status)?;
+
+        conn.execute(
+            "INSERT OR IGNORE INTO cells (id, module_id, policy_json, role, status) \
+             VALUES (?, ?, ?, ?, ?)",
+            rusqlite::params![&id, &module_id, &policy_json, &role, &status],
+        )
+        .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        Ok(())
+    }
+
+    async fn get(&self, id: &CellId) -> Result<Cell> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
+        let id_str = cid_str(id);
+
+        match conn.query_row(
+            "SELECT id, module_id, policy_json, role, status FROM cells WHERE id = ?",
+            [&id_str],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        ) {
+            Ok((id, mid, policy, role, status)) => {
+                deserialize_cell(&id, &mid, &policy, &role, &status)
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                Err(AzulejosError::CellNotFound(id_str))
+            }
+            Err(e) => Err(AzulejosError::Storage(e.to_string())),
+        }
+    }
+
+    async fn list(&self) -> Result<Vec<Cell>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
+
+        let mut stmt = conn
+            .prepare("SELECT id, module_id, policy_json, role, status FROM cells")
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        let rows: Vec<(String, String, String, String, String)> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        rows.into_iter()
+            .map(|(id, mid, policy, role, status)| {
+                deserialize_cell(&id, &mid, &policy, &role, &status)
+            })
+            .collect()
+    }
+
+    async fn update_status(&self, id: &CellId, status: CellStatus) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
+        let id_str = cid_str(id);
+        let status_json = serde_json::to_string(&status)?;
+
+        let affected = conn
+            .execute(
+                "UPDATE cells SET status = ? WHERE id = ?",
+                rusqlite::params![&status_json, &id_str],
+            )
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        if affected == 0 {
+            Err(AzulejosError::CellNotFound(id_str))
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn try_claim_running(&self, id: &CellId) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
+        let id_str = cid_str(id);
+
+        // BEGIN IMMEDIATE acquires the write lock upfront, so no other writer
+        // can sneak in between the status check and the UPDATE.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        let status_json: String = match tx.query_row(
+            "SELECT status FROM cells WHERE id = ?",
+            [&id_str],
+            |row| row.get(0),
+        ) {
+            Ok(s) => s,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                return Err(AzulejosError::CellNotFound(id_str));
+            }
+            Err(e) => return Err(AzulejosError::Storage(e.to_string())),
+        };
+
+        let status: CellStatus = serde_json::from_str(&status_json)?;
+        if status != CellStatus::Idle {
+            return Err(AzulejosError::CellNotIdle(format!("{status:?}")));
+        }
+
+        let running_json = serde_json::to_string(&CellStatus::Running)?;
+        tx.execute(
+            "UPDATE cells SET status = ? WHERE id = ?",
+            rusqlite::params![&running_json, &id_str],
+        )
+        .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        tx.commit()
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        Ok(())
     }
 }

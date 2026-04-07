@@ -10,14 +10,19 @@ async fn main() -> anyhow::Result<()> {
 
     info!("starting azulejos control plane");
 
+    let db_path = std::env::var("AZULEJOS_DB").unwrap_or_else(|_| "azulejos.db".to_string());
+    let conn = rusqlite::Connection::open(&db_path)?;
+    state_store::schema::apply_schema(&conn)?;
+    let conn = Arc::new(std::sync::Mutex::new(conn));
+
     let state = Arc::new(control_plane::state::AppState {
-        runtime:        Arc::new(runtime::engine::WasmtimeEngine::new()?),
-        state_store:    Arc::new(state_store::InMemoryStateStore::new()),
-        module_store:   Arc::new(runtime::module_store::InMemoryModuleStore::new()),
-        cell_registry:  Arc::new(state_store::InMemoryCellRegistry::new()),
-        graph:          Arc::new(graph::store::SqlitePetgraphStore),
-        messaging:      Arc::new(messaging::mailbox::InProcessMessaging),
-        audit:          Arc::new(audit::sqlite::SqliteAuditLog),
+        runtime:       Arc::new(runtime::engine::WasmtimeEngine::new()?),
+        state_store:   Arc::new(state_store::SqliteStateStore::new(Arc::clone(&conn))),
+        module_store:  Arc::new(runtime::module_store::InMemoryModuleStore::new()),
+        cell_registry: Arc::new(state_store::SqliteCellRegistry::new(Arc::clone(&conn))),
+        graph:         Arc::new(graph::store::SqlitePetgraphStore),
+        messaging:     Arc::new(messaging::mailbox::InProcessMessaging),
+        audit:         Arc::new(audit::sqlite::SqliteAuditLog),
     });
 
     let app = control_plane::router::build(state);

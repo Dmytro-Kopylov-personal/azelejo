@@ -26,9 +26,11 @@ pub trait StateStore: Send + Sync {
     async fn history(&self, cell_id: &CellId) -> Result<Vec<StateRevision>>;
 }
 
+pub mod schema;
 pub mod sqlite;
 pub mod in_memory;
 pub mod cell_registry;
 
-pub use cell_registry::{CellRegistry, InMemoryCellRegistry};
+pub use cell_registry::{CellRegistry, InMemoryCellRegistry, SqliteCellRegistry};
 pub use in_memory::InMemoryStateStore;
+pub use sqlite::SqliteStateStore;
