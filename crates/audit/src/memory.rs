@@ -27,7 +27,7 @@ impl InMemoryAuditLog {
     pub fn get_stored_sync(&self, transition_id: &TransitionId) -> Option<Receipt> {
         self.receipts
             .lock()
-            .unwrap()
+            .ok()?
             .get(transition_id)
             .cloned()
     }
@@ -49,19 +49,22 @@ impl crate::AuditLog for InMemoryAuditLog {
         let id = AuditId::new();
         self.receipts
             .lock()
-            .unwrap()
+            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?
             .insert(receipt.transition_id.clone(), receipt.clone());
         Ok(id)
     }
 
     async fn get_trace(&self, _trace_id: &TraceId) -> Result<Vec<AuditRecord>> {
-        Ok(vec![])
+        // In-memory audit does not index by trace_id.
+        Err(AzulejosError::Internal(
+            "get_trace not supported by InMemoryAuditLog".to_string(),
+        ))
     }
 
     async fn get_receipt(&self, transition_id: &TransitionId) -> Result<Receipt> {
         self.receipts
             .lock()
-            .unwrap()
+            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?
             .get(transition_id)
             .cloned()
             .ok_or_else(|| {

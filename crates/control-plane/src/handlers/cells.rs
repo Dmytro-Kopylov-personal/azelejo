@@ -172,6 +172,10 @@ pub async fn invoke_cell(
         .await
         .map_err(ApiError::from)?;
 
+    // Snapshot state data before it's moved into TransitionInput — needed later
+    // to compute state_after_digest from the patch without an extra DB round-trip.
+    let state_before_data = current_state.data.clone();
+
     // Build transition input
     let transition_input = TransitionInput {
         cell_id: cell_id.clone(),
@@ -205,7 +209,7 @@ pub async fn invoke_cell(
         ApiError::from(e)
     })?;
 
-    // B4 fix: commit state BEFORE resetting to Idle so no concurrent invoke
+    // Commit state BEFORE resetting to Idle so no concurrent invoke
     // can start on stale state while the commit is in flight.
     if result.status == TransitionStatus::Ok {
         state
@@ -219,15 +223,15 @@ pub async fn invoke_cell(
             .await
             .map_err(|e| ApiError::conflict(e.to_string()))?;
 
-        // Load the committed state to obtain the real post-commit digest.
-        match state.state_store.load(&cell_id).await {
-            Ok(new_state) => {
-                result.state_after_digest = new_state.digest;
-            }
-            Err(err) => {
-                tracing::warn!(cell_id = %cell_id, error = %err, "could not load post-commit state for digest");
-            }
-        }
+        // Compute state_after_digest locally from the patch — avoids an extra
+        // DB round-trip and cannot silently produce a wrong digest if the load
+        // were to fail after a successful commit.
+        let new_data = result
+            .state_patch
+            .apply_to_data(&state_before_data)
+            .map_err(|e| ApiError::internal(format!("post-patch digest error: {e}")))?;
+        result.state_after_digest = ContentDigest::of_json(&new_data)
+            .map_err(|e| ApiError::internal(format!("post-patch digest error: {e}")))?;
     }
 
     // Only reset to Idle after the state commit has durably succeeded (or was skipped).
@@ -239,8 +243,9 @@ pub async fn invoke_cell(
         tracing::error!(cell_id = %cell_id, error = %err, "failed to reset cell to Idle");
     }
 
-    // Compute output_digest over the patch the cell declared.
-    let output_digest = ContentDigest::of_json(&result.state_patch)
+    // Compute output_digest over the emitted messages the cell declared —
+    // separating intent (what the cell said it wanted) from delivery reality.
+    let output_digest = ContentDigest::of_json(&result.emitted)
         .map_err(|e| ApiError::internal(format!("output digest error: {e}")))?;
 
     let receipt = Receipt {
@@ -257,12 +262,13 @@ pub async fn invoke_cell(
         timestamp: Utc::now(),
     };
 
-    // Record in audit — best-effort: a logging failure must not fail the request.
+    // Record in audit — best-effort: a logging failure must not fail the request,
+    // but it IS an error — the audit invariant is broken.
     if let Err(err) = state.audit.record_transition(&result, &receipt).await {
-        tracing::warn!(
+        tracing::error!(
             transition_id = %result.transition_id.0,
             error = %err,
-            "audit record failed"
+            "audit record failed — execution evidence not persisted"
         );
     }
 
