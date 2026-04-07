@@ -12,6 +12,7 @@ members = [
     "examples/hello-cell",
     "examples/ping-pong",
     "examples/small-swarm",
+    "tests/integration",
 ]
 resolver = "2"
 
@@ -67,6 +68,9 @@ chrono           = { version = "0.4", features = ["serde"] }
 # Error handling
 thiserror        = { version = "1" }
 anyhow           = { version = "1" }
+
+# Encoding
+base64          = { version = "0.22" }
 
 # Async traits
 async-trait      = { version = "0.1" }

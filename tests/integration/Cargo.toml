@@ -1,0 +1,29 @@
+[package]
+name = "integration-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+# Internal crates
+control-plane  = { path = "../../crates/control-plane" }
+azulejos-core  = { path = "../../crates/azulejos-core" }
+runtime        = { path = "../../crates/runtime" }
+state-store    = { path = "../../crates/state-store" }
+graph          = { path = "../../crates/graph" }
+messaging      = { path = "../../crates/messaging" }
+audit          = { path = "../../crates/audit" }
+
+# Async runtime
+tokio          = { workspace = true }
+
+# HTTP / testing
+axum           = { workspace = true }
+tower          = { version = "0.4", features = ["util"] }
+http-body-util = "0.1"
+
+# Serialization
+serde_json     = { workspace = true }
+
+# WASM fixture compilation
+wat            = "1"
