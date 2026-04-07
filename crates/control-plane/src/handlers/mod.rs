@@ -7,6 +7,7 @@ use serde_json::json;
 
 pub mod cells;
 pub mod graph;
+pub mod messages;
 pub mod modules;
 
 /// Unified API error type that converts to an axum response.

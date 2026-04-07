@@ -24,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
         module_store:  Arc::new(runtime::module_store::InMemoryModuleStore::new()),
         cell_registry: Arc::new(state_store::SqliteCellRegistry::new(Arc::clone(&conn))),
         graph:         Arc::new(graph::store::SqlitePetgraphStore::new(Arc::clone(&conn))?),
-        messaging:     Arc::new(messaging::mailbox::InProcessMessaging),
+        messaging:     Arc::new(messaging::mailbox::InProcessMessaging::new()),
         audit:         Arc::new(audit::sqlite::SqliteAuditLog::new(Arc::clone(&conn))),
     });
 
