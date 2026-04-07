@@ -59,24 +59,15 @@ pub struct WasmtimeEngine {
 
 impl WasmtimeEngine {
     /// Create a new engine with fuel metering enabled.
-    ///
-    /// Panics only if wasmtime fails to create an engine from a hardcoded config,
-    /// which should be impossible in practice.
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self> {
         let mut config = wasmtime::Config::new();
         config.consume_fuel(true);
         let engine = wasmtime::Engine::new(&config)
-            .expect("wasmtime Engine::new with static config must not fail");
-        Self {
+            .map_err(|e| AzulejosError::Internal(format!("wasmtime engine init failed: {e}")))?;
+        Ok(Self {
             engine,
             module_cache: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-}
-
-impl Default for WasmtimeEngine {
-    fn default() -> Self {
-        Self::new()
+        })
     }
 }
 
@@ -242,6 +233,14 @@ fn run_in_wasm(
     let out_ptr = ((packed_result as u64) >> 32) as usize;
     let out_len = (packed_result as u64 & 0xFFFF_FFFF) as usize;
 
+    // Cap output size before allocating — an adversarial module could return a huge length.
+    const MAX_WASM_OUTPUT_BYTES: usize = 1 * 1024 * 1024; // 1 MiB
+    if out_len > MAX_WASM_OUTPUT_BYTES {
+        return ExecOutcome::HostError(format!(
+            "WASM output length {out_len} exceeds {MAX_WASM_OUTPUT_BYTES}-byte limit"
+        ));
+    }
+
     let mut out_bytes = vec![0u8; out_len];
     if let Err(e) = memory.read(&store, out_ptr, &mut out_bytes) {
         return ExecOutcome::HostError(format!("memory read failed: {e}"));
@@ -258,16 +257,19 @@ fn run_in_wasm(
     }
 }
 
-/// Classify a wasmtime error into a `TransitionStatus`.
+/// Classify a wasmtime error into an `ExecOutcome`.
 ///
-/// Fuel exhaustion → `LimitExceeded { Fuel }`.
-/// Any other trap → `Panicked { trap }`.
+/// Uses the typed `TrapCode` API — not string matching — so this is stable
+/// across wasmtime version upgrades.
 fn classify_wasm_error(e: anyhow::Error) -> ExecOutcome {
-    let msg = e.to_string();
-    let status = if msg.contains("all fuel consumed") || msg.contains("OutOfFuel") {
+    use wasmtime::Trap;
+    let status = if e.downcast_ref::<Trap>()
+        .map(|t| *t == Trap::OutOfFuel)
+        .unwrap_or(false)
+    {
         TransitionStatus::LimitExceeded { limit: LimitKind::Fuel }
     } else {
-        TransitionStatus::Panicked { trap: msg }
+        TransitionStatus::Panicked { trap: e.to_string() }
     };
     ExecOutcome::Limited { status }
 }

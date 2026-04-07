@@ -24,7 +24,7 @@ pub struct Policy {
 
 impl Policy {
     /// Sensible defaults for a basic worker cell.
-    pub fn default_worker() -> Self {
+    pub fn default_worker() -> Result<Self, serde_json::Error> {
         let mut p = Policy {
             id: PolicyId(String::new()),
             memory_limit_bytes: 64 * 1024 * 1024, // 64 MiB
@@ -36,11 +36,10 @@ impl Policy {
             allowed_effects: vec![],
             digest: ContentDigest(String::new()),
         };
-        // Compute and assign digest
-        let digest = ContentDigest::of_json(&p).expect("policy serialization is infallible");
+        let digest = ContentDigest::of_json(&p)?;
         p.digest = digest.clone();
         p.id = PolicyId(digest.0);
-        p
+        Ok(p)
     }
 }
 

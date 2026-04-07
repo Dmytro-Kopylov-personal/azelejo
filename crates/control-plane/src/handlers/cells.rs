@@ -138,20 +138,20 @@ pub async fn invoke_cell(
         None => vec![],
     };
 
-    // Load cell — 404 if not found
+    // Atomically check Idle and claim Running in a single write-lock operation.
+    // Prevents the TOCTOU race where two concurrent invocations both observe Idle.
+    state
+        .cell_registry
+        .try_claim_running(&cell_id)
+        .await
+        .map_err(ApiError::from)?;
+
+    // Load cell data now that we hold the Running claim.
     let cell = state
         .cell_registry
         .get(&cell_id)
         .await
         .map_err(ApiError::from)?;
-
-    // Enforce Idle precondition — 409 if busy
-    if cell.status != CellStatus::Idle {
-        return Err(ApiError::conflict(format!(
-            "cell is not idle (current status: {:?})",
-            cell.status
-        )));
-    }
 
     // Load current state
     let current_state = state
@@ -165,13 +165,6 @@ pub async fn invoke_cell(
     let wasm_bytes = state
         .module_store
         .load(&cell.module_id)
-        .await
-        .map_err(ApiError::from)?;
-
-    // Mark cell as Running
-    state
-        .cell_registry
-        .update_status(&cell_id, CellStatus::Running)
         .await
         .map_err(ApiError::from)?;
 
@@ -190,21 +183,26 @@ pub async fn invoke_cell(
         },
     };
 
-    // Execute WASM transition — always reset cell to Idle afterwards
+    // Execute WASM transition
     let exec_result = state
         .runtime
         .execute(transition_input, &wasm_bytes)
         .await;
 
-    // Always return cell to Idle (even on host-level error)
-    let _ = state
-        .cell_registry
-        .update_status(&cell_id, CellStatus::Idle)
-        .await;
+    let result = exec_result.map_err(|e| {
+        // Attempt to reset cell to Idle on host-level error; log if that also fails.
+        let registry = Arc::clone(&state.cell_registry);
+        let cid = cell_id.clone();
+        tokio::spawn(async move {
+            if let Err(err) = registry.update_status(&cid, CellStatus::Idle).await {
+                tracing::error!(cell_id = %cid, error = %err, "failed to reset cell to Idle after host error");
+            }
+        });
+        ApiError::from(e)
+    })?;
 
-    let result = exec_result.map_err(ApiError::from)?;
-
-    // Commit state patch on success
+    // B4 fix: commit state BEFORE resetting to Idle so no concurrent invoke
+    // can start on stale state while the commit is in flight.
     if result.status == TransitionStatus::Ok {
         state
             .state_store
@@ -215,10 +213,16 @@ pub async fn invoke_cell(
                 result.transition_id.clone(),
             )
             .await
-            .map_err(|e| {
-                // Unexpected conflict (shouldn't happen in single-invoke M1 flow)
-                ApiError::conflict(e.to_string())
-            })?;
+            .map_err(|e| ApiError::conflict(e.to_string()))?;
+    }
+
+    // Only reset to Idle after the state commit has durably succeeded (or was skipped).
+    if let Err(err) = state
+        .cell_registry
+        .update_status(&cell_id, CellStatus::Idle)
+        .await
+    {
+        tracing::error!(cell_id = %cell_id, error = %err, "failed to reset cell to Idle");
     }
 
     Ok(Json(result))
