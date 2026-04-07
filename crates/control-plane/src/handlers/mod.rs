@@ -6,6 +6,7 @@ use axum::{
 use serde_json::json;
 
 pub mod cells;
+pub mod graph;
 pub mod modules;
 
 /// Unified API error type that converts to an axum response.
@@ -41,6 +42,7 @@ impl From<azulejos_core::error::AzulejosError> for ApiError {
         match e {
             AzulejosError::CellNotFound(_) => Self::not_found(e.to_string()),
             AzulejosError::ModuleNotFound(_) => Self::not_found(e.to_string()),
+            AzulejosError::EdgeNotFound(_) => Self::not_found(e.to_string()),
             AzulejosError::CellNotIdle(_) => Self::conflict(e.to_string()),
             AzulejosError::RevisionConflict { .. } => Self::conflict(e.to_string()),
             _ => Self::internal(e.to_string()),
