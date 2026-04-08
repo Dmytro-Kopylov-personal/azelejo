@@ -3,6 +3,7 @@ use azulejos_core::ids::{AuditId, CellId, ContentDigest, ModuleId, TraceId, Tran
 use azulejos_core::receipt::Receipt;
 use azulejos_core::transition::{TransitionResult, TransitionStatus};
 use chrono::Utc;
+use rusqlite::OptionalExtension;
 use std::sync::{Arc, Mutex};
 use tracing::debug;
 use uuid::Uuid;
@@ -101,10 +102,51 @@ impl crate::AuditLog for SqliteAuditLog {
             .lock()
             .map_err(|_| AzulejosError::Storage("audit mutex poisoned".to_string()))?;
 
+        // Query the most recent audit record for this cell to build the Merkle chain.
+        let prev_digest: Option<String> = {
+            let prev_row: std::result::Result<Option<(String, String, String, String, String, Option<String>, String)>, _> = conn
+                .query_row(
+                    "SELECT id, cell_id, transition_id, trace_id, event_type, prev_record_digest, created_at \
+                     FROM audit_records WHERE cell_id = ? ORDER BY created_at DESC LIMIT 1",
+                    [&cell_id_str],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, String>(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| AzulejosError::Storage(e.to_string()));
+
+            match prev_row? {
+                None => None,
+                Some((id_s, cid_s, tid_s, trid_s, evt, prd, ts)) => {
+                    let prev_record = AuditRecord {
+                        id: parse_audit_id(&id_s)?,
+                        cell_id: parse_cell_id(&cid_s)?,
+                        transition_id: parse_transition_id(&tid_s)?,
+                        trace_id: parse_trace_id(&trid_s)?,
+                        event_type: evt,
+                        created_at: parse_timestamp(&ts)?,
+                        prev_record_digest: prd.map(ContentDigest),
+                    };
+                    let digest = ContentDigest::of_json(&prev_record)
+                        .map_err(|e| AzulejosError::Storage(format!("chain digest error: {e}")))?;
+                    Some(digest.0)
+                }
+            }
+        };
+
         conn.execute(
             "INSERT INTO audit_records \
-             (id, cell_id, transition_id, trace_id, event_type, payload_json, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+             (id, cell_id, transition_id, trace_id, event_type, payload_json, prev_record_digest, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             rusqlite::params![
                 &audit_id_str,
                 &cell_id_str,
@@ -112,6 +154,7 @@ impl crate::AuditLog for SqliteAuditLog {
                 &trace_id_str,
                 event_type,
                 &payload_json,
+                &prev_digest,
                 &created_at,
             ],
         )
@@ -150,12 +193,12 @@ impl crate::AuditLog for SqliteAuditLog {
 
         let mut stmt = conn
             .prepare(
-                "SELECT id, cell_id, transition_id, trace_id, event_type, created_at \
+                "SELECT id, cell_id, transition_id, trace_id, event_type, prev_record_digest, created_at \
                  FROM audit_records WHERE trace_id = ? ORDER BY created_at ASC",
             )
             .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
-        let rows: Vec<(String, String, String, String, String, String)> = stmt
+        let rows: Vec<(String, String, String, String, String, Option<String>, String)> = stmt
             .query_map([&trace_id_str], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -163,7 +206,8 @@ impl crate::AuditLog for SqliteAuditLog {
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
                 ))
             })
             .map_err(|e| AzulejosError::Storage(e.to_string()))?
@@ -171,7 +215,7 @@ impl crate::AuditLog for SqliteAuditLog {
             .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
         let mut records = Vec::with_capacity(rows.len());
-        for (id_str, cell_id_str, tid_str, trid_str, event_type, created_at_str) in rows {
+        for (id_str, cell_id_str, tid_str, trid_str, event_type, prd_str, created_at_str) in rows {
             records.push(AuditRecord {
                 id: parse_audit_id(&id_str)?,
                 cell_id: parse_cell_id(&cell_id_str)?,
@@ -179,6 +223,7 @@ impl crate::AuditLog for SqliteAuditLog {
                 trace_id: parse_trace_id(&trid_str)?,
                 event_type,
                 created_at: parse_timestamp(&created_at_str)?,
+                prev_record_digest: prd_str.map(ContentDigest),
             });
         }
 
@@ -238,6 +283,51 @@ impl crate::AuditLog for SqliteAuditLog {
             status,
             message_outcomes: vec![],
             timestamp,
+        })
+    }
+
+    async fn get_audit_record(&self, transition_id: &TransitionId) -> Result<AuditRecord> {
+        let transition_id_str = transition_id.0.to_string();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AzulejosError::Storage("audit mutex poisoned".to_string()))?;
+
+        let row: (String, String, String, String, String, Option<String>, String) = conn
+            .query_row(
+                "SELECT id, cell_id, transition_id, trace_id, event_type, prev_record_digest, created_at \
+                 FROM audit_records WHERE transition_id = ?",
+                [&transition_id_str],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                },
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => AzulejosError::Internal(format!(
+                    "audit record not found for transition {}",
+                    transition_id_str
+                )),
+                other => AzulejosError::Storage(other.to_string()),
+            })?;
+
+        let (id_str, cid_str, tid_str, trid_str, event_type, prd_str, ts_str) = row;
+
+        Ok(AuditRecord {
+            id: parse_audit_id(&id_str)?,
+            cell_id: parse_cell_id(&cid_str)?,
+            transition_id: parse_transition_id(&tid_str)?,
+            trace_id: parse_trace_id(&trid_str)?,
+            event_type,
+            created_at: parse_timestamp(&ts_str)?,
+            prev_record_digest: prd_str.map(ContentDigest),
         })
     }
 }

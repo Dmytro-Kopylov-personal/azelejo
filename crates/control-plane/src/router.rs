@@ -4,7 +4,7 @@ use axum::{
 };
 use std::sync::Arc;
 
-use crate::handlers::{cells, graph, messages, modules};
+use crate::handlers::{audit, cells, graph, messages, modules};
 use crate::state::AppState;
 
 /// Build the axum router with all API routes wired to real handlers.
@@ -30,12 +30,13 @@ pub fn build(state: Arc<AppState>) -> Router {
         // Messaging
         .route("/messages", post(messages::publish_message))
         .route("/cells/:id/mailbox", get(messages::get_mailbox))
+        // Audit / trust metadata
+        .route("/transitions/:id", get(audit::get_transition))
+        .route("/transitions/:id/receipt", get(audit::get_transition_receipt))
+        .route("/traces/:trace_id", get(audit::get_trace))
         // Stub routes for future milestones
         .route("/cells/:id/state", get(not_implemented))
         .route("/cells/:id/state/history", get(not_implemented))
-        .route("/transitions/:id", get(not_implemented))
-        .route("/transitions/:id/receipt", get(not_implemented))
-        .route("/traces/:trace_id", get(not_implemented))
         .with_state(state)
 }
 

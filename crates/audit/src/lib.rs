@@ -1,5 +1,5 @@
 use azulejos_core::error::Result;
-use azulejos_core::ids::{AuditId, CellId, TraceId, TransitionId};
+use azulejos_core::ids::{AuditId, CellId, ContentDigest, TraceId, TransitionId};
 use azulejos_core::receipt::Receipt;
 use azulejos_core::transition::TransitionResult;
 use chrono::{DateTime, Utc};
@@ -14,6 +14,9 @@ pub struct AuditRecord {
     pub trace_id: TraceId,
     pub event_type: String,
     pub created_at: DateTime<Utc>,
+    /// SHA-256 of the previous AuditRecord's canonical JSON for this cell.
+    /// `None` for the first record of a cell (genesis).
+    pub prev_record_digest: Option<ContentDigest>,
 }
 
 /// Trait for the audit/trace layer.
@@ -30,6 +33,9 @@ pub trait AuditLog: Send + Sync {
 
     /// Retrieve a receipt by transition_id.
     async fn get_receipt(&self, transition_id: &TransitionId) -> Result<Receipt>;
+
+    /// Retrieve a single audit record by transition_id.
+    async fn get_audit_record(&self, transition_id: &TransitionId) -> Result<AuditRecord>;
 }
 
 pub mod schema;
