@@ -8,13 +8,14 @@ pub fn apply_schema(conn: &rusqlite::Connection) -> Result<()> {
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS audit_records (
-            id            TEXT PRIMARY KEY,
-            cell_id       TEXT NOT NULL,
-            transition_id TEXT NOT NULL,
-            trace_id      TEXT NOT NULL,
-            event_type    TEXT NOT NULL,
-            payload_json  TEXT NOT NULL,
-            created_at    TEXT NOT NULL
+            id                  TEXT PRIMARY KEY,
+            cell_id             TEXT NOT NULL,
+            transition_id       TEXT NOT NULL,
+            trace_id            TEXT NOT NULL,
+            event_type          TEXT NOT NULL,
+            payload_json        TEXT NOT NULL,
+            prev_record_digest  TEXT,
+            created_at          TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS receipts (

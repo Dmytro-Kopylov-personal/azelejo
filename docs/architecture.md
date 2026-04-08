@@ -137,12 +137,10 @@ State values are typed:
 
 ```
 StateValue =
-    | Null
     | Bool(bool)
     | Int(i64)
     | Float(f64)
     | Text(String)
-    | Bytes(Vec<u8>)
     | List(Vec<StateValue>)
     | Map(BTreeMap<String, StateValue>)   // BTreeMap — not HashMap; required for canonical digests
 ```
@@ -807,7 +805,7 @@ in the schema marks the extension point.
 | M3 | Structured transitions: standard format, transition IDs, digests, audit records | core, audit |
 | M4 | Graph model: nodes with roles, typed edges, interaction validation | graph, control-plane |
 | M5 | Messaging: channels, mailboxes, graph-validated routing | messaging, graph, policy |
-| M6 | Swarm examples: multi-cell flows, trace graphs | examples/, all crates exercised |
+| M6 | Swarm examples: multi-cell flows, trace graphs | examples/, all crates exercised | ✓ |
 | M7 | Trust metadata: module digests, policy digests, receipt format | audit, policy, core |
 | M8 | Tick mode (experimental): epoch execution, deterministic next-tick | runtime (new mode), core |
 

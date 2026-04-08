@@ -5,6 +5,7 @@ use axum::{
 };
 use serde_json::json;
 
+pub mod audit;
 pub mod cells;
 pub mod graph;
 pub mod messages;
