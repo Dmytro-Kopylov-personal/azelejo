@@ -12,6 +12,7 @@ members = [
     "examples/hello-cell",
     "examples/ping-pong",
     "examples/small-swarm",
+    "examples/epoch-grid",
     "tests/integration",
 ]
 resolver = "2"
