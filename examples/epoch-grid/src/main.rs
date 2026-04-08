@@ -58,6 +58,7 @@ fn make_app() -> axum::Router {
         messaging:     Arc::new(messaging::mailbox::InProcessMessaging::new()),
         audit:         Arc::new(audit::sqlite::SqliteAuditLog::new(Arc::clone(&conn))),
         epoch:         Arc::new(AtomicU64::new(0)),
+        tick_lock:     Arc::new(tokio::sync::Mutex::new(())),
     });
     control_plane::router::build(state)
 }

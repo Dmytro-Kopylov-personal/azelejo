@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use tokio::sync::Mutex;
 
 use audit::AuditLog;
 use graph::GraphStore;
@@ -21,4 +22,7 @@ pub struct AppState {
     /// Each `POST /tick` atomically increments this and executes all idle cells
     /// in topological order for that epoch.
     pub epoch: Arc<AtomicU64>,
+    /// Serialises concurrent tick requests: only one tick epoch may be in-flight
+    /// at a time. Prevents interleaved execution and double-counting of cells.
+    pub tick_lock: Arc<Mutex<()>>,
 }

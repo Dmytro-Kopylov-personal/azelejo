@@ -44,9 +44,16 @@ pub struct TickResponse {
 /// recorded in the response with `skipped: true`.
 ///
 /// Returns `409 Conflict` if the graph contains a cycle (tick requires a DAG).
+/// Returns `423 Locked` if another tick is already in progress.
 pub async fn advance_tick(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<TickResponse>, ApiError> {
+    // Serialise concurrent ticks: only one epoch may execute at a time.
+    // `try_lock` returns an error immediately if another tick holds the lock,
+    // which becomes a 423 Locked response rather than queuing up a flood of ticks.
+    let _tick_guard = state.tick_lock.try_lock()
+        .map_err(|_| ApiError::locked("another tick is already in progress"))?;
+
     // Atomically increment epoch — this is the epoch we are now executing.
     let epoch = state.epoch.fetch_add(1, Ordering::SeqCst) + 1;
 

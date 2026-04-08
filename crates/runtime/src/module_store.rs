@@ -1,5 +1,6 @@
 use azulejos_core::error::{AzulejosError, Result};
 use azulejos_core::ids::ModuleId;
+use rusqlite::OptionalExtension as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -23,7 +24,7 @@ pub trait ModuleStore: Send + Sync {
 
 /// In-memory `ModuleStore` backed by a `RwLock<HashMap>`.
 ///
-/// Suitable for M1/testing. Not persistent across restarts.
+/// Suitable for testing only. Loses all modules on restart.
 pub struct InMemoryModuleStore {
     modules: Arc<RwLock<HashMap<ModuleId, Vec<u8>>>>,
 }
@@ -60,5 +61,91 @@ impl ModuleStore for InMemoryModuleStore {
 
     async fn exists(&self, id: &ModuleId) -> Result<bool> {
         Ok(self.modules.read().await.contains_key(id))
+    }
+}
+
+// ── SQLite-backed module store ────────────────────────────────────────────────
+
+/// SQLite-backed `ModuleStore`.
+///
+/// Stores raw WASM bytes in the `wasm_modules` table (BLOB column).
+/// Survives restarts; modules are deduplicated by content-addressed `ModuleId`.
+pub struct SqliteModuleStore {
+    conn: Arc<std::sync::Mutex<rusqlite::Connection>>,
+}
+
+impl SqliteModuleStore {
+    pub fn new(conn: Arc<std::sync::Mutex<rusqlite::Connection>>) -> Result<Self> {
+        {
+            let db = conn.lock()
+                .map_err(|_| AzulejosError::Internal("sqlite lock poisoned".into()))?;
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS wasm_modules (
+                    id    TEXT PRIMARY KEY,
+                    bytes BLOB NOT NULL
+                );",
+            )
+            .map_err(|e| AzulejosError::Internal(format!("wasm_modules schema: {e}")))?;
+        }
+        Ok(Self { conn })
+    }
+}
+
+#[async_trait::async_trait]
+impl ModuleStore for SqliteModuleStore {
+    async fn store(&self, id: &ModuleId, bytes: Vec<u8>) -> Result<()> {
+        let conn = Arc::clone(&self.conn);
+        let id_str = id.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = conn.lock()
+                .map_err(|_| AzulejosError::Internal("sqlite lock poisoned".into()))?;
+            db.execute(
+                "INSERT OR IGNORE INTO wasm_modules (id, bytes) VALUES (?1, ?2)",
+                rusqlite::params![id_str, bytes],
+            )
+            .map_err(|e| AzulejosError::Internal(format!("module store insert: {e}")))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| AzulejosError::Internal(format!("spawn_blocking: {e}")))?
+    }
+
+    async fn load(&self, id: &ModuleId) -> Result<Vec<u8>> {
+        let conn = Arc::clone(&self.conn);
+        let id_str = id.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = conn.lock()
+                .map_err(|_| AzulejosError::Internal("sqlite lock poisoned".into()))?;
+            let bytes: Option<Vec<u8>> = db
+                .query_row(
+                    "SELECT bytes FROM wasm_modules WHERE id = ?1",
+                    rusqlite::params![id_str],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| AzulejosError::Internal(format!("module load: {e}")))?;
+            bytes.ok_or_else(|| AzulejosError::ModuleNotFound(id_str))
+        })
+        .await
+        .map_err(|e| AzulejosError::Internal(format!("spawn_blocking: {e}")))?
+    }
+
+    async fn exists(&self, id: &ModuleId) -> Result<bool> {
+        let conn = Arc::clone(&self.conn);
+        let id_str = id.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = conn.lock()
+                .map_err(|_| AzulejosError::Internal("sqlite lock poisoned".into()))?;
+            let count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM wasm_modules WHERE id = ?1",
+                    rusqlite::params![id_str],
+                    |row| row.get(0),
+                )
+                .map_err(|e| AzulejosError::Internal(format!("module exists: {e}")))?;
+            Ok(count > 0)
+        })
+        .await
+        .map_err(|e| AzulejosError::Internal(format!("spawn_blocking: {e}")))?
     }
 }
