@@ -34,15 +34,7 @@ pub async fn get_transition(
         .audit
         .get_audit_record(&transition_id)
         .await
-        .map_err(|e| {
-            use azulejos_core::error::AzulejosError;
-            match e {
-                AzulejosError::Internal(ref msg) if msg.contains("not found") => {
-                    ApiError::not_found(format!("transition '{}' not found", id))
-                }
-                other => ApiError::from(other),
-            }
-        })?;
+        .map_err(ApiError::from)?;
     Ok(Json(record))
 }
 
@@ -59,15 +51,7 @@ pub async fn get_transition_receipt(
         .audit
         .get_receipt(&transition_id)
         .await
-        .map_err(|e| {
-            use azulejos_core::error::AzulejosError;
-            match e {
-                AzulejosError::Internal(ref msg) if msg.contains("not found") => {
-                    ApiError::not_found(format!("receipt for transition '{}' not found", id))
-                }
-                other => ApiError::from(other),
-            }
-        })?;
+        .map_err(ApiError::from)?;
     Ok(Json(receipt))
 }
 

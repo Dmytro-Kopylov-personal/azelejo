@@ -1,7 +1,7 @@
 use azulejos_core::error::Result;
 use azulejos_core::ids::{AuditId, CellId, ContentDigest, TraceId, TransitionId};
 use azulejos_core::receipt::Receipt;
-use azulejos_core::transition::TransitionResult;
+use azulejos_core::transition::{TransitionResult, TransitionStatus};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +17,17 @@ pub struct AuditRecord {
     /// SHA-256 of the previous AuditRecord's canonical JSON for this cell.
     /// `None` for the first record of a cell (genesis).
     pub prev_record_digest: Option<ContentDigest>,
+}
+
+/// Map a `TransitionStatus` to its string event type stored in `audit_records`.
+pub(crate) fn transition_status_to_event_type(status: &TransitionStatus) -> &'static str {
+    match status {
+        TransitionStatus::Ok => "TransitionOk",
+        TransitionStatus::Failed { .. } => "TransitionFailed",
+        TransitionStatus::Panicked { .. } => "TransitionPanicked",
+        TransitionStatus::LimitExceeded { .. } => "LimitExceeded",
+        TransitionStatus::Conflict { .. } => "Conflict",
+    }
 }
 
 /// Trait for the audit/trace layer.

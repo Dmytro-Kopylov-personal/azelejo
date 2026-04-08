@@ -45,6 +45,8 @@ impl From<azulejos_core::error::AzulejosError> for ApiError {
             AzulejosError::CellNotFound(_) => Self::not_found(e.to_string()),
             AzulejosError::ModuleNotFound(_) => Self::not_found(e.to_string()),
             AzulejosError::EdgeNotFound(_) => Self::not_found(e.to_string()),
+            AzulejosError::AuditRecordNotFound(_) => Self::not_found(e.to_string()),
+            AzulejosError::ReceiptNotFound(_) => Self::not_found(e.to_string()),
             AzulejosError::CellNotIdle(_) => Self::conflict(e.to_string()),
             AzulejosError::RevisionConflict { .. } => Self::conflict(e.to_string()),
             _ => Self::internal(e.to_string()),

@@ -11,6 +11,12 @@ pub enum AzulejosError {
     #[error("edge not found: {0}")]
     EdgeNotFound(String),
 
+    #[error("audit record not found: {0}")]
+    AuditRecordNotFound(String),
+
+    #[error("receipt not found: {0}")]
+    ReceiptNotFound(String),
+
     #[error("interaction denied: {0}")]
     InteractionDenied(String),
 

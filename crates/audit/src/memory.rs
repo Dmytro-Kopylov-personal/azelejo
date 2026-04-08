@@ -6,7 +6,7 @@ use azulejos_core::ids::{AuditId, CellId, ContentDigest, TraceId, TransitionId};
 use azulejos_core::receipt::Receipt;
 use azulejos_core::transition::TransitionResult;
 
-use crate::AuditRecord;
+use crate::{transition_status_to_event_type, AuditRecord};
 
 /// In-memory audit log for testing.
 ///
@@ -73,7 +73,7 @@ impl crate::AuditLog for InMemoryAuditLog {
             cell_id: result.cell_id.clone(),
             transition_id: result.transition_id.clone(),
             trace_id: result.trace_id.clone(),
-            event_type: "TransitionOk".to_string(),
+            event_type: transition_status_to_event_type(&result.status).to_string(),
             created_at: chrono::Utc::now(),
             prev_record_digest,
         };
@@ -96,11 +96,19 @@ impl crate::AuditLog for InMemoryAuditLog {
         Ok(id)
     }
 
-    async fn get_trace(&self, _trace_id: &TraceId) -> Result<Vec<AuditRecord>> {
-        // In-memory audit does not index by trace_id.
-        Err(AzulejosError::Internal(
-            "get_trace not supported by InMemoryAuditLog".to_string(),
-        ))
+    async fn get_trace(&self, trace_id: &TraceId) -> Result<Vec<AuditRecord>> {
+        // Filter records by trace_id from the in-memory store.
+        let records = self
+            .records
+            .lock()
+            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
+        let mut matching: Vec<AuditRecord> = records
+            .values()
+            .filter(|r| r.trace_id == *trace_id)
+            .cloned()
+            .collect();
+        matching.sort_by_key(|r| r.created_at);
+        Ok(matching)
     }
 
     async fn get_receipt(&self, transition_id: &TransitionId) -> Result<Receipt> {
@@ -110,7 +118,7 @@ impl crate::AuditLog for InMemoryAuditLog {
             .get(transition_id)
             .cloned()
             .ok_or_else(|| {
-                AzulejosError::Internal(format!(
+                AzulejosError::ReceiptNotFound(format!(
                     "receipt not found for transition {:?}",
                     transition_id
                 ))
@@ -124,7 +132,7 @@ impl crate::AuditLog for InMemoryAuditLog {
             .get(transition_id)
             .cloned()
             .ok_or_else(|| {
-                AzulejosError::Internal(format!(
+                AzulejosError::AuditRecordNotFound(format!(
                     "audit record not found for transition {:?}",
                     transition_id
                 ))
