@@ -1,12 +1,9 @@
 //! # viz-3d — Azulejos Three.js Visualizer
 //!
-//! Spins up a 5×5 WASM cell grid, starts a local HTTP server, and opens the
-//! browser to a Three.js visualization with:
-//!   • Glowing icosahedral cell nodes (bloom post-processing)
-//!   • Animated directed edges with flowing energy particles
-//!   • Color heat-map: blue (idle) → cyan → green → yellow → red (active)
-//!   • Auto-tick mode with configurable speed
-//!   • ASCII art header and live receipt log
+//! Topology-agnostic: reads whatever cells and edges exist in the running
+//! control-plane and visualizes them with a force-directed 3D layout.
+//! The demo ships a 5×5 grid as a default example, but any topology you
+//! register via the API is rendered automatically on the next poll cycle.
 //!
 //! Run with:
 //!   cargo run -p viz-3d
@@ -46,37 +43,28 @@ fn counter_wasm() -> Vec<u8> {
 
 struct VizState {
     app: Arc<control_plane::state::AppState>,
-    /// grid[row][col] = cell_id string
-    grid: Vec<Vec<String>>,
-    /// Directed edges: (from_row, from_col, to_row, to_col)
-    edges: Vec<(usize, usize, usize, usize)>,
 }
 
-// ── Grid-state response ───────────────────────────────────────────────────────
+// ── Graph-state response (topology-agnostic) ──────────────────────────────────
 
 #[derive(Serialize)]
-struct GridStateResponse {
+struct GraphStateResponse {
     epoch: u64,
-    rows: usize,
-    cols: usize,
-    cells: Vec<CellInfo>,
+    nodes: Vec<NodeInfo>,
     edges: Vec<EdgeInfo>,
 }
 
 #[derive(Serialize)]
-struct CellInfo {
-    row: usize,
-    col: usize,
-    cell_id: String,
+struct NodeInfo {
+    id: String,
+    label: String,
     count: i64,
 }
 
 #[derive(Serialize)]
 struct EdgeInfo {
-    from_row: usize,
-    from_col: usize,
-    to_row: usize,
-    to_col: usize,
+    from_id: String,
+    to_id: String,
 }
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
@@ -85,48 +73,51 @@ async fn serve_ui() -> Html<&'static str> {
     Html(UI_HTML)
 }
 
-async fn grid_state(State(viz): State<Arc<VizState>>) -> Json<GridStateResponse> {
+async fn graph_state(State(viz): State<Arc<VizState>>) -> Json<GraphStateResponse> {
     let epoch = viz.app.epoch.load(std::sync::atomic::Ordering::SeqCst);
-    let mut cells = Vec::new();
 
-    for (row, row_vec) in viz.grid.iter().enumerate() {
-        for (col, cell_id) in row_vec.iter().enumerate() {
-            let cid = azulejos_core::ids::CellId(
-                uuid::Uuid::parse_str(cell_id).unwrap_or_default()
-            );
-            let count = match viz.app.state_store.load(&cid).await {
-                Ok(state) => match state.data.get("count") {
-                    Some(azulejos_core::state::StateValue::Int(n)) => *n,
-                    _ => 0,
-                },
-                Err(_) => 0,
-            };
-            cells.push(CellInfo { row, col, cell_id: cell_id.clone(), count });
-        }
+    // List all registered cells
+    let cells = match viz.app.cell_registry.list().await {
+        Ok(c) => c,
+        Err(_) => return Json(GraphStateResponse { epoch, nodes: vec![], edges: vec![] }),
+    };
+
+    // For each cell, load its current state and extract `count`
+    let mut nodes = Vec::new();
+    for cell in &cells {
+        let count = match viz.app.state_store.load(&cell.id).await {
+            Ok(state) => match state.data.get("count") {
+                Some(azulejos_core::state::StateValue::Int(n)) => *n,
+                _ => 0,
+            },
+            Err(_) => 0,
+        };
+        // Short UUID prefix as label (topology-agnostic)
+        let label = cell.id.0.to_string()[..8].to_string();
+        nodes.push(NodeInfo { id: cell.id.0.to_string(), label, count });
     }
 
-    let edges = viz
-        .edges
-        .iter()
-        .map(|(fr, fc, tr, tc)| EdgeInfo {
-            from_row: *fr,
-            from_col: *fc,
-            to_row: *tr,
-            to_col: *tc,
-        })
-        .collect();
+    // List all graph edges
+    let edges = match viz.app.graph.list_edges().await {
+        Ok(graph_edges) => graph_edges
+            .into_iter()
+            .map(|e| EdgeInfo {
+                from_id: e.from.0.to_string(),
+                to_id:   e.to.0.to_string(),
+            })
+            .collect(),
+        Err(_) => vec![],
+    };
 
-    Json(GridStateResponse { epoch, rows: 5, cols: 5, cells, edges })
+    Json(GraphStateResponse { epoch, nodes, edges })
 }
 
 async fn tick_step(State(viz): State<Arc<VizState>>) -> Response {
     let req = Request::builder()
         .method("POST")
         .uri("/tick")
-        .header("content-type", "application/json")
         .body(Body::empty())
         .unwrap();
-
     let cp = control_plane::router::build(Arc::clone(&viz.app));
     match cp.oneshot(req).await {
         Ok(resp) => {
@@ -138,109 +129,91 @@ async fn tick_step(State(viz): State<Arc<VizState>>) -> Response {
     }
 }
 
-// ── App setup ─────────────────────────────────────────────────────────────────
+// ── Default 5×5 grid topology setup ──────────────────────────────────────────
+//
+// Creates the example topology on startup. Replace or extend this to create
+// any topology you want — the visualizer will pick it up automatically.
 
-async fn setup_grid(
-    app: Arc<control_plane::state::AppState>,
-) -> (Vec<Vec<String>>, Vec<(usize, usize, usize, usize)>) {
+async fn setup_example_topology(app: Arc<control_plane::state::AppState>) {
     const ROWS: usize = 5;
     const COLS: usize = 5;
 
     let wasm = counter_wasm();
-
-    // Upload module
-    let mod_req = Request::builder()
-        .method("POST")
-        .uri("/modules")
-        .header("content-type", "application/octet-stream")
-        .body(Body::from(wasm))
-        .unwrap();
     let cp = control_plane::router::build(Arc::clone(&app));
-    let resp = cp.oneshot(mod_req).await.unwrap();
+    let resp = cp.oneshot(
+        Request::builder()
+            .method("POST").uri("/modules")
+            .header("content-type", "application/octet-stream")
+            .body(Body::from(wasm)).unwrap()
+    ).await.unwrap();
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let mod_json: Value = serde_json::from_slice(&body).unwrap();
     let module_id = mod_json["module_id"].as_str().unwrap().to_string();
 
-    // Create cells
     let policy = azulejos_core::Policy::default_worker().unwrap();
     let mut grid: Vec<Vec<String>> = Vec::new();
-    for row in 0..ROWS {
+
+    for _row in 0..ROWS {
         let mut row_vec = Vec::new();
-        for col in 0..COLS {
-            let cp = control_plane::router::build(Arc::clone(&app));
+        for _col in 0..COLS {
             let payload = json!({
                 "module_id": module_id,
                 "role": "Worker",
                 "policy": policy,
             });
-            let req = Request::builder()
-                .method("POST")
-                .uri("/cells")
-                .header("content-type", "application/json")
-                .body(Body::from(payload.to_string()))
-                .unwrap();
-            let resp = cp.oneshot(req).await.unwrap();
+            let cp = control_plane::router::build(Arc::clone(&app));
+            let resp = cp.oneshot(
+                Request::builder()
+                    .method("POST").uri("/cells")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string())).unwrap()
+            ).await.unwrap();
             let body = resp.into_body().collect().await.unwrap().to_bytes();
-            let cell_json: Value = serde_json::from_slice(&body)
-                .unwrap_or_else(|e| panic!("cell create failed: {} — body: {:?}", e, String::from_utf8_lossy(&body)));
-            let cell_id = cell_json["cell_id"].as_str().unwrap().to_string();
-            row_vec.push(cell_id);
+            let cell_json: Value = serde_json::from_slice(&body).unwrap();
+            row_vec.push(cell_json["cell_id"].as_str().unwrap().to_string());
         }
         grid.push(row_vec);
     }
 
-    // Wire edges: row-major DAG (each cell → right and down)
-    let mut edges = Vec::new();
+    // Row-major DAG: right + down edges
     for row in 0..ROWS {
         for col in 0..COLS {
-            if col + 1 < COLS {
-                edges.push((row, col, row, col + 1));
-            }
-            if row + 1 < ROWS {
-                edges.push((row, col, row + 1, col));
+            for (tr, tc) in [
+                (row, col.wrapping_add(1)),
+                (row.wrapping_add(1), col),
+            ] {
+                if tr < ROWS && tc < COLS {
+                    let payload = json!({
+                        "from": grid[row][col],
+                        "to":   grid[tr][tc],
+                        "kind": {"type":"message_channel","channels":["tick"],"direction":"Unidirectional"}
+                    });
+                    let cp = control_plane::router::build(Arc::clone(&app));
+                    let _ = cp.oneshot(
+                        Request::builder()
+                            .method("POST").uri("/graph/edges")
+                            .header("content-type", "application/json")
+                            .body(Body::from(payload.to_string())).unwrap()
+                    ).await;
+                }
             }
         }
     }
-
-    for (from_row, from_col, to_row, to_col) in &edges {
-        let from_id = &grid[*from_row][*from_col];
-        let to_id = &grid[*to_row][*to_col];
-        let cp = control_plane::router::build(Arc::clone(&app));
-        let payload = json!({
-            "from": from_id,
-            "to": to_id,
-            "kind": {
-                "type": "message_channel",
-                "channels": ["tick"],
-                "direction": "Unidirectional"
-            }
-        });
-        let req = Request::builder()
-            .method("POST")
-            .uri("/graph/edges")
-            .header("content-type", "application/json")
-            .body(Body::from(payload.to_string()))
-            .unwrap();
-        let _ = cp.oneshot(req).await;
-    }
-
-    (grid, edges)
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter("warn")
-        .init();
+    tracing_subscriber::fmt().with_env_filter("warn").init();
 
     println!();
     println!("╔══════════════════════════════════════════════════════╗");
     println!("║   ⬡  AZULEJOS  —  3D  CELL  GRAPH  VISUALIZER  ⬡   ║");
     println!("╚══════════════════════════════════════════════════════╝");
     println!();
-    println!("  Setting up in-memory cell grid...");
+    println!("  Building example 5×5 topology (swap setup_example_topology()");
+    println!("  for any topology you want — the viz picks it up live)...");
 
     let conn = rusqlite::Connection::open(":memory:")?;
     state_store::schema::apply_schema(&conn)?;
@@ -260,139 +233,117 @@ async fn main() -> anyhow::Result<()> {
         tick_lock:     Arc::new(tokio::sync::Mutex::new(())),
     });
 
-    println!("  Creating 5×5 WASM cells + 40 directed edges...");
-    let (grid, edges) = setup_grid(Arc::clone(&app_state)).await;
-    println!("  ✅  25 cells ready, grid wired");
+    setup_example_topology(Arc::clone(&app_state)).await;
+    println!("  ✅  25 cells + 40 edges ready");
 
-    let viz = Arc::new(VizState {
-        app: Arc::clone(&app_state),
-        grid,
-        edges,
-    });
+    let viz = Arc::new(VizState { app: Arc::clone(&app_state) });
 
     let router = Router::new()
         .route("/", get(serve_ui))
-        .route("/grid-state", get(grid_state))
+        .route("/graph-state", get(graph_state))
         .route("/tick", post(tick_step))
         .with_state(viz);
 
     let port = 7777u16;
-    let addr = format!("127.0.0.1:{port}");
     println!();
     println!("  ┌─────────────────────────────────────────────────┐");
     println!("  │  Server ready → http://localhost:{port}           │");
-    println!("  │  Opening browser...                             │");
-    println!("  │  Press Ctrl+C to stop                           │");
+    println!("  │  Topology-agnostic: any graph you create shows   │");
+    println!("  │  up automatically on the next poll cycle.        │");
+    println!("  │  Press Ctrl+C to stop                            │");
     println!("  └─────────────────────────────────────────────────┘");
     println!();
 
-    // Open browser after a brief delay
     tokio::spawn(async move {
-        tokio::time::sleep(tokio::time::Duration::from_millis(600)).await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
         let _ = std::process::Command::new("open")
             .arg(format!("http://localhost:{port}"))
             .spawn();
     });
 
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
     axum::serve(listener, router).await?;
     Ok(())
 }
 
-// ── Embedded Three.js UI ──────────────────────────────────────────────────────
+// ── Embedded Three.js UI (topology-agnostic force-directed layout) ────────────
 
-static UI_HTML: &str = r#"<!DOCTYPE html>
+static UI_HTML: &str = r##"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>AZULEJOS — Cell Graph Visualizer</title>
 <style>
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  body { background: #000; overflow: hidden; font-family: 'Courier New', monospace; color: #0ff; }
-  #canvas-container { position: fixed; inset: 0; }
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#000; overflow:hidden; font-family:'Courier New',monospace; color:#0ff; }
+  #canvas-container { position:fixed; inset:0; }
 
   #header {
-    position: fixed; top: 0; left: 0; right: 0; z-index: 10;
-    background: linear-gradient(180deg, rgba(0,0,0,0.95) 0%, transparent 100%);
-    padding: 12px 20px 24px;
-    pointer-events: none;
+    position:fixed; top:0; left:0; right:0; z-index:10;
+    background:linear-gradient(180deg,rgba(0,0,0,.95) 0%,transparent 100%);
+    padding:10px 20px 22px; pointer-events:none;
   }
   #ascii-title {
-    font-size: 11px; line-height: 1.2;
-    color: #0ff; text-shadow: 0 0 10px #0ff, 0 0 20px #0ff;
-    white-space: pre;
-    letter-spacing: 1px;
+    font-size:10px; line-height:1.25; color:#0ff;
+    text-shadow:0 0 10px #0ff,0 0 20px #0ff;
+    white-space:pre; letter-spacing:1px;
   }
 
   #hud {
-    position: fixed; bottom: 0; left: 0; right: 0; z-index: 10;
-    background: linear-gradient(0deg, rgba(0,0,0,0.95) 0%, transparent 100%);
-    padding: 24px 20px 16px;
-    display: flex; align-items: flex-end; gap: 20px;
+    position:fixed; bottom:0; left:0; right:0; z-index:10;
+    background:linear-gradient(0deg,rgba(0,0,0,.95) 0%,transparent 100%);
+    padding:22px 20px 14px;
+    display:flex; align-items:flex-end; gap:16px;
   }
-
-  #controls {
-    display: flex; align-items: center; gap: 12px;
-    pointer-events: all;
-  }
+  #controls { display:flex; align-items:center; gap:10px; pointer-events:all; }
   .btn {
-    background: transparent; border: 1px solid #0ff; color: #0ff;
-    padding: 6px 16px; cursor: pointer; font-family: inherit; font-size: 13px;
-    text-transform: uppercase; letter-spacing: 2px;
-    transition: all 0.2s;
-    text-shadow: 0 0 8px #0ff;
-    box-shadow: 0 0 8px rgba(0,255,255,0.2);
+    background:transparent; border:1px solid #0ff; color:#0ff;
+    padding:5px 14px; cursor:pointer; font-family:inherit; font-size:12px;
+    text-transform:uppercase; letter-spacing:2px; transition:all .2s;
+    text-shadow:0 0 8px #0ff; box-shadow:0 0 8px rgba(0,255,255,.2);
   }
-  .btn:hover { background: rgba(0,255,255,0.15); box-shadow: 0 0 16px rgba(0,255,255,0.5); }
-  .btn.active { background: rgba(0,255,255,0.2); border-color: #ff0; color: #ff0;
-    text-shadow: 0 0 8px #ff0; box-shadow: 0 0 12px rgba(255,255,0,0.4); }
-
-  #speed-label { font-size: 12px; color: #888; }
+  .btn:hover { background:rgba(0,255,255,.15); box-shadow:0 0 16px rgba(0,255,255,.5); }
+  .btn.active { background:rgba(0,255,255,.2); border-color:#ff0; color:#ff0;
+    text-shadow:0 0 8px #ff0; box-shadow:0 0 12px rgba(255,255,0,.4); }
   #speed-slider {
-    -webkit-appearance: none; width: 100px; height: 2px;
-    background: #0ff; outline: none; opacity: 0.8;
+    -webkit-appearance:none; width:90px; height:2px; background:#0ff; outline:none;
   }
   #speed-slider::-webkit-slider-thumb {
-    -webkit-appearance: none; width: 12px; height: 12px;
-    border-radius: 50%; background: #0ff; cursor: pointer;
-    box-shadow: 0 0 6px #0ff;
+    -webkit-appearance:none; width:11px; height:11px;
+    border-radius:50%; background:#0ff; cursor:pointer; box-shadow:0 0 6px #0ff;
   }
-
-  #epoch-display {
-    font-size: 28px; font-weight: bold; letter-spacing: 4px;
-    color: #ff0; text-shadow: 0 0 20px #ff0, 0 0 40px #ff0;
-    margin-left: auto;
-  }
-  #epoch-label { font-size: 10px; color: #888; letter-spacing: 3px; }
+  #epoch-display { font-size:26px; font-weight:bold; letter-spacing:4px;
+    color:#ff0; text-shadow:0 0 20px #ff0,0 0 40px #ff0; margin-left:auto; }
+  #epoch-label { font-size:10px; color:#888; letter-spacing:3px; }
+  #node-count { font-size:11px; color:#444; letter-spacing:2px; margin-left:12px; }
 
   #log-panel {
-    position: fixed; right: 0; top: 100px; bottom: 80px; width: 280px; z-index: 10;
-    background: rgba(0,0,0,0.7); border-left: 1px solid rgba(0,255,255,0.2);
-    padding: 12px; overflow: hidden;
-    pointer-events: none;
+    position:fixed; right:0; top:90px; bottom:70px; width:270px; z-index:10;
+    background:rgba(0,0,0,.75); border-left:1px solid rgba(0,255,255,.2);
+    padding:10px; overflow:hidden; pointer-events:none;
   }
-  #log-title { font-size: 10px; color: #0ff; letter-spacing: 3px; margin-bottom: 8px;
-    text-shadow: 0 0 8px #0ff; }
-  #log-entries { font-size: 10px; line-height: 1.6; color: #0a0; overflow: hidden; }
-  .log-entry { border-bottom: 1px solid rgba(0,255,0,0.1); padding: 3px 0;
-    animation: fadeIn 0.3s ease; }
-  .log-epoch { color: #ff0; }
-  .log-cell { color: #0ff; }
-  .log-digest { color: #0a0; font-size: 9px; }
+  #log-title { font-size:10px; color:#0ff; letter-spacing:3px; margin-bottom:8px;
+    text-shadow:0 0 8px #0ff; }
+  #log-entries { font-size:10px; line-height:1.6; color:#0a0; }
+  .log-entry { border-bottom:1px solid rgba(0,255,0,.1); padding:3px 0;
+    animation:fadeIn .3s ease; }
+  .log-epoch { color:#ff0; } .log-cell { color:#0ff; }
+  .log-digest { color:#0a0; font-size:9px; }
+  @keyframes fadeIn { from{opacity:0;transform:translateY(-4px)} to{opacity:1} }
 
+  #layout-badge {
+    position:fixed; left:20px; bottom:70px; z-index:10; pointer-events:none;
+    font-size:9px; color:#333; letter-spacing:2px;
+  }
   #color-legend {
-    position: fixed; left: 20px; top: 50%; transform: translateY(-50%);
-    z-index: 10; pointer-events: none;
+    position:fixed; left:20px; top:50%; transform:translateY(-50%);
+    z-index:10; pointer-events:none;
   }
-  .legend-item { display: flex; align-items: center; gap: 8px; margin: 4px 0; font-size: 10px; color: #666; }
-  .legend-dot { width: 10px; height: 10px; border-radius: 50%; }
-
-  @keyframes fadeIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; } }
+  .legend-item { display:flex; align-items:center; gap:7px; margin:4px 0; font-size:10px; color:#555; }
+  .legend-dot { width:9px; height:9px; border-radius:50%; }
 </style>
 </head>
 <body>
-
 <div id="canvas-container"></div>
 
 <div id="header">
@@ -403,20 +354,22 @@ static UI_HTML: &str = r#"<!DOCTYPE html>
  ██╔══██║ ███╔╝  ██║   ██║██║     ██╔══╝  ██   ██║██║   ██║╚════██║
  ██║  ██║███████╗╚██████╔╝███████╗███████╗╚█████╔╝╚██████╔╝███████║
  ╚═╝  ╚═╝╚══════╝ ╚═════╝ ╚══════╝╚══════╝ ╚════╝  ╚═════╝ ╚══════╝
-         ATTESTED CELLULAR GRAPH RUNTIME  ·  WASM CELLS  ·  BLOOM</pre>
+         ·  FORCE-DIRECTED  ·  TOPOLOGY-AGNOSTIC  ·  LIVE  ·</pre>
 </div>
 
 <div id="hud">
   <div id="controls">
     <button class="btn" id="btn-tick" onclick="doTick()">⚡ TICK</button>
     <button class="btn" id="btn-auto" onclick="toggleAuto()">▶ AUTO</button>
-    <span id="speed-label">SPEED</span>
+    <span style="font-size:11px;color:#555">SPD</span>
     <input type="range" id="speed-slider" min="1" max="10" value="3">
     <button class="btn" id="btn-orbit" onclick="toggleOrbit()">⟲ ORBIT</button>
+    <button class="btn" id="btn-relayout" onclick="relayout()">⊹ RELAYOUT</button>
   </div>
-  <div style="margin-left:auto; text-align:right">
+  <span id="node-count"></span>
+  <div style="margin-left:auto;text-align:right">
     <div id="epoch-label">EPOCH</div>
-    <div id="epoch-display">0</div>
+    <div id="epoch-display">0000</div>
   </div>
 </div>
 
@@ -426,21 +379,18 @@ static UI_HTML: &str = r#"<!DOCTYPE html>
 </div>
 
 <div id="color-legend">
-  <div style="font-size:10px;color:#444;margin-bottom:6px;letter-spacing:2px">COUNT</div>
-  <div class="legend-item"><div class="legend-dot" style="background:#1a44ff;box-shadow:0 0 6px #1a44ff"></div> 0</div>
-  <div class="legend-item"><div class="legend-dot" style="background:#00ffff;box-shadow:0 0 6px #0ff"></div> 1-3</div>
-  <div class="legend-item"><div class="legend-dot" style="background:#00ff66;box-shadow:0 0 6px #0f6"></div> 4-7</div>
-  <div class="legend-item"><div class="legend-dot" style="background:#ffff00;box-shadow:0 0 6px #ff0"></div> 8-15</div>
-  <div class="legend-item"><div class="legend-dot" style="background:#ff4400;box-shadow:0 0 6px #f40"></div> 16+</div>
+  <div style="font-size:9px;color:#333;margin-bottom:6px;letter-spacing:2px">COUNT</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#1a44ff;box-shadow:0 0 5px #1a44ff"></div>0</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#00ccff;box-shadow:0 0 5px #0cf"></div>1–3</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#00ff88;box-shadow:0 0 5px #0f8"></div>4–7</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#ffee00;box-shadow:0 0 5px #fe0"></div>8–15</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#ff4400;box-shadow:0 0 5px #f40"></div>16+</div>
 </div>
 
+<div id="layout-badge">FORCE-DIRECTED LAYOUT • POLLS /graph-state</div>
+
 <script type="importmap">
-{
-  "imports": {
-    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
-  }
-}
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
 </script>
 
 <script type="module">
@@ -450,392 +400,371 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 
-// ── Scene setup ─────────────────────────────────────────────────────────────
-
-const container = document.getElementById('canvas-container');
-const W = window.innerWidth, H = window.innerHeight;
-
-const renderer = new THREE.WebGLRenderer({ antialias: true });
-renderer.setSize(W, H);
-renderer.setPixelRatio(window.devicePixelRatio);
+// ── Scene ────────────────────────────────────────────────────────────────────
+const renderer = new THREE.WebGLRenderer({ antialias:true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(devicePixelRatio);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.0;
-container.appendChild(renderer.domElement);
+document.getElementById('canvas-container').appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x000408);
-scene.fog = new THREE.FogExp2(0x000408, 0.04);
+scene.fog = new THREE.FogExp2(0x000408, 0.025);
 
-const camera = new THREE.PerspectiveCamera(60, W / H, 0.1, 200);
-camera.position.set(0, 8, 22);
-camera.lookAt(0, 0, 0);
+const camera = new THREE.PerspectiveCamera(55, innerWidth/innerHeight, 0.1, 300);
+camera.position.set(0, 6, 28);
 
-// Bloom post-processing
 const composer = new EffectComposer(renderer);
 composer.addPass(new RenderPass(scene, camera));
-const bloom = new UnrealBloomPass(
-  new THREE.Vector2(W, H),
-  1.2,   // strength
-  0.5,   // radius
-  0.15   // threshold
-);
-composer.addPass(bloom);
+composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 1.2, 0.5, 0.15));
 
-// OrbitControls
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.05;
-controls.target.set(0, 0, 0);
 controls.autoRotate = true;
-controls.autoRotateSpeed = 0.4;
+controls.autoRotateSpeed = 0.35;
 
-// Lights
-const ambient = new THREE.AmbientLight(0x001122, 2.0);
-scene.add(ambient);
-const pointLight = new THREE.PointLight(0x0088ff, 3, 50);
-pointLight.position.set(0, 10, 5);
-scene.add(pointLight);
+scene.add(new THREE.AmbientLight(0x001122, 2));
+const ptLight = new THREE.PointLight(0x0088ff, 3, 80);
+ptLight.position.set(0, 12, 6);
+scene.add(ptLight);
 
-// ── Starfield ───────────────────────────────────────────────────────────────
-
+// Stars
+const starPos = new Float32Array(1400 * 3);
+for (let i = 0; i < starPos.length; i++) starPos[i] = (Math.random()-0.5)*220;
 const starGeo = new THREE.BufferGeometry();
-const starCount = 1200;
-const starPos = new Float32Array(starCount * 3);
-for (let i = 0; i < starCount * 3; i++) {
-  starPos[i] = (Math.random() - 0.5) * 200;
-}
 starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
-const starMat = new THREE.PointsMaterial({ color: 0xffffff, size: 0.15, sizeAttenuation: true });
-scene.add(new THREE.Points(starGeo, starMat));
+scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({ color:0xffffff, size:0.14 })));
 
-// Subtle grid of floating dust particles
-const dustGeo = new THREE.BufferGeometry();
-const dustCount = 300;
-const dustPos = new Float32Array(dustCount * 3);
+// Dust
+const dustCount = 350;
+const dustArr = new Float32Array(dustCount * 3);
 for (let i = 0; i < dustCount; i++) {
-  dustPos[i*3]   = (Math.random() - 0.5) * 30;
-  dustPos[i*3+1] = (Math.random() - 0.5) * 15;
-  dustPos[i*3+2] = (Math.random() - 0.5) * 20;
+  dustArr[i*3]   = (Math.random()-.5)*40;
+  dustArr[i*3+1] = (Math.random()-.5)*20;
+  dustArr[i*3+2] = (Math.random()-.5)*30;
 }
-dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
-const dustMat = new THREE.PointsMaterial({ color: 0x004466, size: 0.08, transparent: true, opacity: 0.6 });
-scene.add(new THREE.Points(dustGeo, dustMat));
+const dustGeo = new THREE.BufferGeometry();
+dustGeo.setAttribute('position', new THREE.BufferAttribute(dustArr, 3));
+const dustPts = new THREE.Points(dustGeo, new THREE.PointsMaterial({ color:0x004466, size:0.07, transparent:true, opacity:0.5 }));
+scene.add(dustPts);
 
-// ── Colour utility ───────────────────────────────────────────────────────────
-
-function countToColor(count) {
-  if (count === 0) return new THREE.Color(0x1a44ff);
-  if (count <= 3)  return new THREE.Color(0x00ccff);
-  if (count <= 7)  return new THREE.Color(0x00ff88);
-  if (count <= 15) return new THREE.Color(0xffee00);
+// ── Colour ───────────────────────────────────────────────────────────────────
+function countToColor(n) {
+  if (n===0) return new THREE.Color(0x1a44ff);
+  if (n<=3)  return new THREE.Color(0x00ccff);
+  if (n<=7)  return new THREE.Color(0x00ff88);
+  if (n<=15) return new THREE.Color(0xffee00);
   return new THREE.Color(0xff4400);
 }
+function countToIntensity(n) { return 0.4 + Math.min(n*0.12, 2); }
 
-function countToIntensity(count) {
-  return 0.4 + Math.min(count * 0.12, 2.0);
-}
+// ── Graph state ───────────────────────────────────────────────────────────────
+// nodes: Map<id, {mesh, wire, label, pos:{x,y,z}, vel:{x,y,z}, count, tickAnim}>
+// edgeLines: Map<`${from}→${to}`, {line, arrow, flashAnim}>
+const nodes = new Map();
+const edgeLines = new Map();
 
-// ── Build cell nodes ─────────────────────────────────────────────────────────
+const nodeGeo  = new THREE.IcosahedronGeometry(0.38, 2);
+const cageGeo  = new THREE.EdgesGeometry(new THREE.IcosahedronGeometry(0.41, 2));
+const tempV    = new THREE.Vector3();
 
-const ROWS = 5, COLS = 5;
-const SPACING = 3.2;
-const nodes = []; // [{mesh, wire, row, col, count, tickAnim, label}]
+function getOrCreateNode(id, label) {
+  if (nodes.has(id)) return nodes.get(id);
 
-const nodeGeo = new THREE.IcosahedronGeometry(0.38, 2);
-const edgeGeo = new THREE.EdgesGeometry(new THREE.IcosahedronGeometry(0.40, 2));
-
-for (let r = 0; r < ROWS; r++) {
-  for (let c = 0; c < COLS; c++) {
-    const x = (c - (COLS-1)/2) * SPACING;
-    const y = ((ROWS-1)/2 - r) * SPACING;
-    const z = (Math.random() - 0.5) * 0.6;
-
-    // Core sphere
-    const mat = new THREE.MeshStandardMaterial({
-      color: 0x001133,
-      emissive: new THREE.Color(0x1a44ff),
-      emissiveIntensity: 0.5,
-      metalness: 0.4,
-      roughness: 0.3,
-    });
-    const mesh = new THREE.Mesh(nodeGeo, mat);
-    mesh.position.set(x, y, z);
-    scene.add(mesh);
-
-    // Wireframe cage
-    const wireMat = new THREE.LineBasicMaterial({
-      color: 0x0099ff, transparent: true, opacity: 0.35
-    });
-    const wire = new THREE.LineSegments(edgeGeo, wireMat);
-    wire.position.set(x, y, z);
-    scene.add(wire);
-
-    // HTML label
-    const label = document.createElement('div');
-    label.style.cssText = `
-      position: fixed; pointer-events: none; z-index: 5;
-      font-family: 'Courier New', monospace; font-size: 10px;
-      color: rgba(0,255,255,0.7); text-shadow: 0 0 6px #0ff;
-      text-align: center; white-space: pre; line-height: 1.3;
-    `;
-    label.textContent = `[${r},${c}]\n0`;
-    document.body.appendChild(label);
-
-    nodes.push({ mesh, wire, row: r, col: c, count: 0, tickAnim: 0, prevCount: 0, label });
-  }
-}
-
-// ── Build directed edges ─────────────────────────────────────────────────────
-
-const edgeLines = [];
-
-function addEdge(r1, c1, r2, c2) {
-  const n1 = nodes[r1 * COLS + c1];
-  const n2 = nodes[r2 * COLS + c2];
-  const p1 = n1.mesh.position;
-  const p2 = n2.mesh.position;
-
-  const dir = new THREE.Vector3().subVectors(p2, p1);
-  const len = dir.length();
-  dir.normalize();
-
-  // Offset start/end so line doesn't overlap node sphere
-  const start = p1.clone().addScaledVector(dir, 0.45);
-  const end   = p2.clone().addScaledVector(dir, -0.55);
-
-  const points = [start, end];
-  const geo = new THREE.BufferGeometry().setFromPoints(points);
-  const mat = new THREE.LineBasicMaterial({
-    color: 0x003366, transparent: true, opacity: 0.5
+  const mat = new THREE.MeshStandardMaterial({
+    color:0x001133, emissive:new THREE.Color(0x1a44ff), emissiveIntensity:0.5,
+    metalness:0.4, roughness:0.3
   });
-  const line = new THREE.Line(geo, mat);
+  const mesh = new THREE.Mesh(nodeGeo, mat);
+  const wire = new THREE.LineSegments(cageGeo, new THREE.LineBasicMaterial({ color:0x0099ff, transparent:true, opacity:0.35 }));
+
+  // Start at random sphere
+  const r = 8, theta = Math.random()*Math.PI*2, phi = Math.acos(2*Math.random()-1);
+  const px = r*Math.sin(phi)*Math.cos(theta);
+  const py = r*Math.sin(phi)*Math.sin(theta);
+  const pz = r*Math.cos(phi);
+  mesh.position.set(px,py,pz);
+  wire.position.copy(mesh.position);
+  scene.add(mesh); scene.add(wire);
+
+  const el = document.createElement('div');
+  el.style.cssText='position:fixed;pointer-events:none;z-index:5;font-family:"Courier New",monospace;font-size:9px;color:rgba(0,255,255,.7);text-shadow:0 0 5px #0ff;text-align:center;white-space:pre;line-height:1.3;';
+  document.body.appendChild(el);
+
+  const nd = { id, label, mesh, wire, label_el:el, pos:{x:px,y:py,z:pz}, vel:{x:0,y:0,z:0}, count:0, tickAnim:0 };
+  nodes.set(id, nd);
+  return nd;
+}
+
+function getOrCreateEdge(fromId, toId) {
+  const key = `${fromId}→${toId}`;
+  if (edgeLines.has(key)) return;
+
+  const nf = nodes.get(fromId), nt = nodes.get(toId);
+  if (!nf || !nt) return;
+
+  const pf = nf.mesh.position.clone();
+  const pt = nt.mesh.position.clone();
+  const dir = new THREE.Vector3().subVectors(pt, pf).normalize();
+  const start = pf.clone().addScaledVector(dir, 0.46);
+  const end   = pt.clone().addScaledVector(dir, -0.58);
+
+  const lineMat = new THREE.LineBasicMaterial({ color:0x002255, transparent:true, opacity:0.5 });
+  const lineGeo = new THREE.BufferGeometry().setFromPoints([start, end]);
+  const line = new THREE.Line(lineGeo, lineMat);
   scene.add(line);
 
-  // Arrow head at the end
-  const arrowLen = 0.25;
+  const arrowLen = 0.22;
   const arrowBase = end.clone().addScaledVector(dir, -arrowLen);
-  const perp = new THREE.Vector3(-dir.y, dir.x, 0).normalize().multiplyScalar(0.12);
-  const arrowPts = [
-    arrowBase.clone().add(perp), end.clone(),
-    arrowBase.clone().sub(perp), end.clone(),
-  ];
-  const arrowGeo = new THREE.BufferGeometry().setFromPoints(arrowPts);
-  const arrowMat = new THREE.LineBasicMaterial({ color: 0x0055aa, transparent: true, opacity: 0.6 });
+  const perp = new THREE.Vector3(-dir.y, dir.x, 0).normalize().multiplyScalar(0.1);
+  const arrowMat = new THREE.LineBasicMaterial({ color:0x004488, transparent:true, opacity:0.6 });
+  const arrowGeo = new THREE.BufferGeometry().setFromPoints([arrowBase.clone().add(perp), end.clone(), arrowBase.clone().sub(perp), end.clone()]);
   const arrow = new THREE.LineSegments(arrowGeo, arrowMat);
   scene.add(arrow);
 
-  edgeLines.push({ line, arrow, mat, arrowMat, r1, c1, r2, c2, flashAnim: 0 });
+  edgeLines.set(key, { line, arrow, lineMat, arrowMat, fromId, toId, flashAnim:0 });
 }
 
-// Row-major DAG: right + down
-for (let r = 0; r < ROWS; r++) {
-  for (let c = 0; c < COLS; c++) {
-    if (c + 1 < COLS) addEdge(r, c, r, c + 1);
-    if (r + 1 < ROWS) addEdge(r, c, r + 1, c);
+// ── Force-directed simulation ─────────────────────────────────────────────────
+const REPULSION  = 18;
+const SPRING     = 0.04;
+const REST_LEN   = 4.5;
+const DAMPING    = 0.82;
+const GRAVITY    = 0.008;  // gentle pull toward centre
+let simActive    = true;
+let simFrame     = 0;
+
+function stepSimulation(edgeList) {
+  if (!simActive) return;
+  simFrame++;
+  // Cool down after 300 frames
+  if (simFrame > 300) { simActive = false; return; }
+  const alpha = Math.max(0.05, 1 - simFrame/280);
+
+  const nArr = [...nodes.values()];
+
+  // Repulsion between all pairs
+  for (let i = 0; i < nArr.length; i++) {
+    for (let j = i+1; j < nArr.length; j++) {
+      const a = nArr[i], b = nArr[j];
+      const dx = b.pos.x - a.pos.x, dy = b.pos.y - a.pos.y, dz = b.pos.z - a.pos.z;
+      const d2 = dx*dx + dy*dy + dz*dz + 0.01;
+      const d = Math.sqrt(d2);
+      const f = (REPULSION / d2) * alpha;
+      const nx=dx/d, ny=dy/d, nz=dz/d;
+      a.vel.x -= f*nx; a.vel.y -= f*ny; a.vel.z -= f*nz;
+      b.vel.x += f*nx; b.vel.y += f*ny; b.vel.z += f*nz;
+    }
+  }
+
+  // Spring attraction on edges
+  for (const [, edge] of edgeLines) {
+    const nf = nodes.get(edge.fromId), nt = nodes.get(edge.toId);
+    if (!nf || !nt) continue;
+    const dx = nt.pos.x-nf.pos.x, dy = nt.pos.y-nf.pos.y, dz = nt.pos.z-nf.pos.z;
+    const d = Math.sqrt(dx*dx+dy*dy+dz*dz)+0.001;
+    const f = SPRING*(d-REST_LEN)*alpha;
+    const nx=dx/d, ny=dy/d, nz=dz/d;
+    nf.vel.x += f*nx; nf.vel.y += f*ny; nf.vel.z += f*nz;
+    nt.vel.x -= f*nx; nt.vel.y -= f*ny; nt.vel.z -= f*nz;
+  }
+
+  // Apply gravity toward centre + damping + integrate
+  for (const n of nArr) {
+    n.vel.x = (n.vel.x - n.pos.x*GRAVITY) * DAMPING;
+    n.vel.y = (n.vel.y - n.pos.y*GRAVITY) * DAMPING;
+    n.vel.z = (n.vel.z - n.pos.z*GRAVITY) * DAMPING;
+    n.pos.x += n.vel.x; n.pos.y += n.vel.y; n.pos.z += n.vel.z;
+    n.mesh.position.set(n.pos.x, n.pos.y, n.pos.z);
+    n.wire.position.copy(n.mesh.position);
+  }
+
+  // Recompute edge geometry
+  rebuildEdgeGeometry();
+}
+
+function rebuildEdgeGeometry() {
+  for (const [, e] of edgeLines) {
+    const nf = nodes.get(e.fromId), nt = nodes.get(e.toId);
+    if (!nf || !nt) continue;
+    const pf = nf.mesh.position.clone(), pt = nt.mesh.position.clone();
+    const dir = new THREE.Vector3().subVectors(pt, pf).normalize();
+    const start = pf.clone().addScaledVector(dir, 0.46);
+    const end   = pt.clone().addScaledVector(dir, -0.58);
+    e.line.geometry.setFromPoints([start, end]);
+    const arrowLen=0.22, arrowBase=end.clone().addScaledVector(dir,-arrowLen);
+    const perp=new THREE.Vector3(-dir.y,dir.x,0).normalize().multiplyScalar(0.1);
+    e.arrow.geometry.setFromPoints([arrowBase.clone().add(perp),end.clone(),arrowBase.clone().sub(perp),end.clone()]);
   }
 }
 
-// ── Label 3D → 2D projection ─────────────────────────────────────────────────
-
-const tempV = new THREE.Vector3();
-function updateLabels() {
-  for (const n of nodes) {
-    tempV.copy(n.mesh.position);
-    tempV.project(camera);
-    const x = (tempV.x *  0.5 + 0.5) * window.innerWidth;
-    const y = (tempV.y * -0.5 + 0.5) * window.innerHeight;
-    n.label.style.left = (x - 18) + 'px';
-    n.label.style.top  = (y + 22) + 'px';
-    n.label.textContent = `[${n.row},${n.col}]\n${n.count}`;
-    const col = countToColor(n.count);
-    n.label.style.color = `rgb(${(col.r*255)|0},${(col.g*255)|0},${(col.b*255)|0})`;
+window.relayout = function() {
+  simFrame = 0; simActive = true;
+  for (const n of nodes.values()) {
+    const r=8, t=Math.random()*Math.PI*2, p=Math.acos(2*Math.random()-1);
+    n.pos = {x:r*Math.sin(p)*Math.cos(t), y:r*Math.sin(p)*Math.sin(t), z:r*Math.cos(p)};
+    n.vel = {x:0,y:0,z:0};
+    n.mesh.position.set(n.pos.x,n.pos.y,n.pos.z);
+    n.wire.position.copy(n.mesh.position);
   }
-}
+};
 
-// ── State polling ────────────────────────────────────────────────────────────
+// ── Graph state polling ───────────────────────────────────────────────────────
+let currentEdgeList = [];
 
-let currentEpoch = 0;
-
-async function refreshState() {
+async function refreshGraphState() {
   try {
-    const res = await fetch('/grid-state');
+    const res = await fetch('/graph-state');
     const data = await res.json();
+    document.getElementById('epoch-display').textContent = String(data.epoch).padStart(4,'0');
 
-    document.getElementById('epoch-display').textContent = String(data.epoch).padStart(4, '0');
-    currentEpoch = data.epoch;
-
-    for (const cell of data.cells) {
-      const n = nodes[cell.row * COLS + cell.col];
-      if (cell.count !== n.count) {
-        n.prevCount = n.count;
-        n.count = cell.count;
-        n.tickAnim = 0.7; // trigger bounce
-        // Update material color
-        const c = countToColor(cell.count);
+    const seenNodes = new Set();
+    for (const nd of data.nodes) {
+      seenNodes.add(nd.id);
+      const n = getOrCreateNode(nd.id, nd.label);
+      if (nd.count !== n.count) {
+        n.count = nd.count;
+        n.tickAnim = 0.75;
+        const c = countToColor(nd.count);
         n.mesh.material.emissive.copy(c);
-        n.mesh.material.emissiveIntensity = countToIntensity(cell.count);
+        n.mesh.material.emissiveIntensity = countToIntensity(nd.count);
         n.wire.material.color.copy(c);
       }
     }
-  } catch(e) { /* server might be busy */ }
+
+    // Remove nodes that no longer exist
+    for (const [id, n] of nodes) {
+      if (!seenNodes.has(id)) {
+        scene.remove(n.mesh); scene.remove(n.wire); n.label_el.remove(); nodes.delete(id);
+      }
+    }
+
+    // Add new edges
+    const seenEdges = new Set();
+    for (const e of data.edges) {
+      const key = `${e.from_id}→${e.to_id}`;
+      seenEdges.add(key);
+      getOrCreateEdge(e.from_id, e.to_id);
+    }
+    // Remove stale edges
+    for (const [key, e] of edgeLines) {
+      if (!seenEdges.has(key)) {
+        scene.remove(e.line); scene.remove(e.arrow); edgeLines.delete(key);
+      }
+    }
+    currentEdgeList = data.edges;
+
+    document.getElementById('node-count').textContent =
+      `${data.nodes.length} NODES  ${data.edges.length} EDGES`;
+  } catch(e) {}
 }
 
 // ── Tick ─────────────────────────────────────────────────────────────────────
-
 let ticking = false;
-
 window.doTick = async function() {
   if (ticking) return;
   ticking = true;
-  document.getElementById('btn-tick').textContent = '⏳ TICKING...';
-
+  document.getElementById('btn-tick').textContent = '⏳…';
   try {
-    const res = await fetch('/tick', { method: 'POST' });
+    const res = await fetch('/tick', { method:'POST' });
     const data = await res.json();
-
-    // Flash edges in topo order (front-to-back wave)
+    // Flash all edges
     let delay = 0;
-    for (const edge of edgeLines) {
-      setTimeout(() => {
-        edge.flashAnim = 1.0;
-        edge.mat.color.setHex(0x00ffff);
-        edge.arrowMat.color.setHex(0x00ffff);
-      }, delay);
-      delay += 18;
+    for (const [,e] of edgeLines) {
+      setTimeout(() => { e.flashAnim=1; e.lineMat.color.setHex(0x00ffff); e.arrowMat.color.setHex(0x00ffff); }, delay);
+      delay += 12;
     }
-    setTimeout(() => flashEdgesOff(), delay + 400);
-
-    await refreshState();
+    setTimeout(() => { for (const [,e] of edgeLines) { e.lineMat.color.setHex(0x002255); e.arrowMat.color.setHex(0x004488); } }, delay+400);
     addToLog(data);
+    await refreshGraphState();
   } catch(e) {}
-
   document.getElementById('btn-tick').textContent = '⚡ TICK';
   ticking = false;
 };
 
-function flashEdgesOff() {
-  for (const e of edgeLines) {
-    e.mat.color.setHex(0x003366);
-    e.arrowMat.color.setHex(0x0055aa);
-    e.flashAnim = 0;
-  }
-}
-
-// ── Auto-tick ────────────────────────────────────────────────────────────────
-
+// ── Auto-tick ─────────────────────────────────────────────────────────────────
 let autoTimer = null;
-
 window.toggleAuto = function() {
   const btn = document.getElementById('btn-auto');
   if (autoTimer) {
-    clearInterval(autoTimer);
-    autoTimer = null;
-    btn.classList.remove('active');
-    btn.textContent = '▶ AUTO';
+    clearInterval(autoTimer); autoTimer = null;
+    btn.classList.remove('active'); btn.textContent = '▶ AUTO';
   } else {
-    const speed = parseInt(document.getElementById('speed-slider').value);
-    const interval = Math.round(2200 / speed);
-    autoTimer = setInterval(() => window.doTick(), interval);
-    btn.classList.add('active');
-    btn.textContent = '⏸ AUTO';
+    const spd = parseInt(document.getElementById('speed-slider').value);
+    autoTimer = setInterval(() => window.doTick(), Math.round(2200/spd));
+    btn.classList.add('active'); btn.textContent = '⏸ AUTO';
   }
 };
-
 document.getElementById('speed-slider').addEventListener('input', function() {
-  if (autoTimer) {
-    clearInterval(autoTimer);
-    const speed = parseInt(this.value);
-    const interval = Math.round(2200 / speed);
-    autoTimer = setInterval(() => window.doTick(), interval);
-  }
+  if (autoTimer) { clearInterval(autoTimer); autoTimer = setInterval(() => window.doTick(), Math.round(2200/parseInt(this.value))); }
 });
-
 window.toggleOrbit = function() {
   controls.autoRotate = !controls.autoRotate;
-  const btn = document.getElementById('btn-orbit');
-  btn.classList.toggle('active', controls.autoRotate);
+  document.getElementById('btn-orbit').classList.toggle('active', controls.autoRotate);
 };
 
-// ── Audit log ────────────────────────────────────────────────────────────────
-
-const MAX_LOG = 14;
+// ── Audit log ─────────────────────────────────────────────────────────────────
 const logEntries = [];
-
-function addToLog(tickResp) {
-  if (!tickResp || !tickResp.results) return;
-  const epoch = tickResp.epoch;
-  for (const r of tickResp.results.slice(0, 3)) {
+function addToLog(resp) {
+  if (!resp?.results) return;
+  for (const r of resp.results.slice(0,3)) {
     if (r.skipped) continue;
-    const tid = r.transition_id || '';
-    const short = tid.length > 8 ? tid.slice(0,8)+'…' : tid;
-    logEntries.unshift({ epoch, cell: r.cell_id.slice(0,8), tid: short });
-    if (logEntries.length > MAX_LOG) logEntries.pop();
+    const tid = r.transition_id||'';
+    logEntries.unshift({ epoch:resp.epoch, cell:r.cell_id.slice(0,8), tid:tid.slice(0,8)+'…' });
+    if (logEntries.length > 14) logEntries.pop();
   }
-  renderLog();
+  document.getElementById('log-entries').innerHTML = logEntries.map(e =>
+    `<div class="log-entry"><span class="log-epoch">ep:${String(e.epoch).padStart(3,'0')}</span><span class="log-cell"> ${e.cell}</span><br><span class="log-digest">↳ ${e.tid}</span></div>`
+  ).join('');
 }
 
-function renderLog() {
-  const el = document.getElementById('log-entries');
-  el.innerHTML = logEntries.map(e => `
-    <div class="log-entry">
-      <span class="log-epoch">ep:${String(e.epoch).padStart(3,'0')}</span>
-      <span class="log-cell"> cell:${e.cell}</span>
-      <br><span class="log-digest">↳ tx:${e.tid}</span>
-    </div>
-  `).join('');
+// ── Label projection ──────────────────────────────────────────────────────────
+function updateLabels() {
+  for (const [,n] of nodes) {
+    tempV.copy(n.mesh.position).project(camera);
+    const x = (tempV.x*.5+.5)*innerWidth;
+    const y = (tempV.y*-.5+.5)*innerHeight;
+    n.label_el.style.left = (x-18)+'px';
+    n.label_el.style.top  = (y+22)+'px';
+    n.label_el.textContent = `${n.label}\n${n.count}`;
+    const c = countToColor(n.count);
+    n.label_el.style.color = `rgb(${(c.r*255)|0},${(c.g*255)|0},${(c.b*255)|0})`;
+  }
 }
 
-// ── Animation loop ───────────────────────────────────────────────────────────
-
+// ── Animation loop ────────────────────────────────────────────────────────────
 const clock = new THREE.Clock();
-let frameCount = 0;
-
+let frame = 0;
 function animate() {
   requestAnimationFrame(animate);
   const t = clock.getElapsedTime();
-  frameCount++;
+  frame++;
 
-  // Poll state every 30 frames
-  if (frameCount % 30 === 0) refreshState();
+  // Poll state every 45 frames (~1.5s at 30fps)
+  if (frame % 45 === 0) refreshGraphState();
 
-  // Animate nodes
-  for (let i = 0; i < nodes.length; i++) {
-    const n = nodes[i];
-    const pulse = 0.85 + 0.15 * Math.sin(t * 1.8 + i * 0.7);
-    n.mesh.material.emissiveIntensity = countToIntensity(n.count) * pulse;
+  // Force sim
+  stepSimulation(currentEdgeList);
 
-    if (n.tickAnim > 0.01) {
-      const s = 1 + n.tickAnim * 0.55;
-      n.mesh.scale.setScalar(s);
-      n.wire.scale.setScalar(s + 0.05);
-      n.tickAnim *= 0.82;
-    } else {
-      n.tickAnim = 0;
-      n.mesh.scale.setScalar(1);
-      n.wire.scale.setScalar(1);
-    }
-
-    // Slowly rotate wireframe cages
-    n.wire.rotation.x = t * 0.18 + i * 0.3;
-    n.wire.rotation.y = t * 0.22 + i * 0.2;
+  // Node animation
+  for (const [,n] of nodes) {
+    const pulse = .85 + .15*Math.sin(t*1.8 + n.id.charCodeAt(0)*.3);
+    n.mesh.material.emissiveIntensity = countToIntensity(n.count)*pulse;
+    if (n.tickAnim > .01) {
+      const s = 1+n.tickAnim*.55; n.mesh.scale.setScalar(s); n.wire.scale.setScalar(s+.05);
+      n.tickAnim *= .82;
+    } else { n.tickAnim=0; n.mesh.scale.setScalar(1); n.wire.scale.setScalar(1); }
+    n.wire.rotation.x = t*.18; n.wire.rotation.y = t*.22;
   }
 
-  // Animate edge flash decay
-  for (const e of edgeLines) {
-    if (e.flashAnim > 0) {
-      e.flashAnim *= 0.93;
-      const v = e.flashAnim;
-      e.mat.opacity        = 0.5 + v * 0.5;
-      e.arrowMat.opacity   = 0.6 + v * 0.4;
-    }
+  // Edge flash decay
+  for (const [,e] of edgeLines) {
+    if (e.flashAnim > .01) { e.flashAnim *= .93; e.lineMat.opacity = .5+e.flashAnim*.5; }
   }
 
   // Drift dust
-  const pos = dustGeo.attributes.position.array;
-  for (let i = 0; i < dustCount; i++) {
-    pos[i*3+1] += 0.002;
-    if (pos[i*3+1] > 8) pos[i*3+1] = -8;
-  }
+  for (let i = 0; i < dustCount; i++) { dustArr[i*3+1] += .002; if (dustArr[i*3+1]>10) dustArr[i*3+1]=-10; }
   dustGeo.attributes.position.needsUpdate = true;
 
   controls.update();
@@ -843,17 +772,13 @@ function animate() {
   composer.render();
 }
 
-// ── Init ─────────────────────────────────────────────────────────────────────
-
 window.addEventListener('resize', () => {
-  camera.aspect = window.innerWidth / window.innerHeight;
-  camera.updateProjectionMatrix();
-  renderer.setSize(window.innerWidth, window.innerHeight);
-  composer.setSize(window.innerWidth, window.innerHeight);
+  camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth,innerHeight); composer.setSize(innerWidth,innerHeight);
 });
 
-refreshState();
+refreshGraphState();
 animate();
 </script>
 </body>
-</html>"#;
+</html>"##;
