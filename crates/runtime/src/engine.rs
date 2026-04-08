@@ -19,7 +19,13 @@ use tracing::debug;
 #[derive(Serialize)]
 struct WasmInput {
     state: BTreeMap<String, StateValue>,
-    payload: Option<String>, // base64-encoded invocation bytes, or null
+    /// Base64-encoded invocation bytes, or null.
+    payload: Option<String>,
+    /// Present when the transition was triggered by a global tick; contains
+    /// the epoch number. WASM modules can check this field to distinguish
+    /// tick-triggered transitions from direct invocations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tick_epoch: Option<u64>,
 }
 
 /// JSON payload read from WASM linear memory after `run` returns.
@@ -92,9 +98,11 @@ impl crate::WasmRuntime for WasmtimeEngine {
                 Some(base64::engine::general_purpose::STANDARD.encode(&inv.bytes))
             }
         });
+        let tick_epoch = input.tick.as_ref().map(|t| t.epoch);
         let wasm_input = WasmInput {
             state: input.state.data.clone(),
             payload: payload_b64,
+            tick_epoch,
         };
         let input_json = serde_json::to_vec(&wasm_input)
             .map_err(|e| AzulejosError::Serialization(e))?;

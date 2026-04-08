@@ -192,6 +192,7 @@ pub async fn invoke_cell(
         policy: cell.policy.clone(),
         message: None,
         invocation: Some(InvocationPayload { bytes: payload_bytes }),
+        tick: None,
         context: ExecutionContext {
             trace_id: TraceId::new(),
             parent_transition_id: None,

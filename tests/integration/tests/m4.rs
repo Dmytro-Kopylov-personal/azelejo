@@ -58,11 +58,10 @@ fn make_app_with_db(db_path: &str) -> axum::Router {
         graph:         Arc::new(SqlitePetgraphStore::new(Arc::clone(&conn)).unwrap()),
         messaging:     Arc::new(InProcessMessaging::new()),
         audit:         Arc::new(SqliteAuditLog::new(Arc::clone(&conn))),
+        epoch:         Arc::new(std::sync::atomic::AtomicU64::new(0)),
     });
     router::build(state)
 }
-
-// ── Request helpers ───────────────────────────────────────────────────────────
 
 async fn collect_json(body: Body) -> serde_json::Value {
     let bytes = body.collect().await.expect("body collect").to_bytes();

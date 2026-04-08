@@ -77,6 +77,7 @@ fn make_app() -> axum::Router {
         graph:         Arc::new(InMemoryGraphStore),
         messaging:     Arc::new(InProcessMessaging::new()),
         audit:         Arc::new(SqliteAuditLog::new(audit_conn)),
+        epoch:         Arc::new(std::sync::atomic::AtomicU64::new(0)),
     });
     router::build(state)
 }

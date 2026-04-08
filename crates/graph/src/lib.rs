@@ -31,6 +31,13 @@ pub trait GraphStore: Send + Sync {
     async fn get_neighbors(&self, cell_id: &CellId) -> Result<Vec<Edge>>;
     /// All active edges in the graph.
     async fn list_edges(&self) -> Result<Vec<Edge>>;
+    /// Returns all cell IDs in a valid topological execution order (sources first).
+    ///
+    /// Used by the tick engine to ensure cells execute in dependency order so
+    /// that upstream cells always run before downstream cells within the same epoch.
+    ///
+    /// Returns an error if the graph contains a cycle.
+    async fn topological_order(&self) -> Result<Vec<CellId>>;
 }
 
 pub mod schema;

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use audit::AuditLog;
 use graph::GraphStore;
@@ -16,4 +17,8 @@ pub struct AppState {
     pub graph: Arc<dyn GraphStore>,
     pub messaging: Arc<dyn MessagingLayer>,
     pub audit: Arc<dyn AuditLog>,
+    /// Monotonically incrementing global epoch counter.
+    /// Each `POST /tick` atomically increments this and executes all idle cells
+    /// in topological order for that epoch.
+    pub epoch: Arc<AtomicU64>,
 }
