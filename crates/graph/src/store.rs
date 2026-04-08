@@ -337,6 +337,30 @@ impl crate::GraphStore for SqlitePetgraphStore {
             params![],
         )
     }
+
+    async fn topological_order(&self) -> Result<Vec<CellId>> {
+        let graph = self.graph.read().map_err(|e| lock_err("graph", e))?;
+        let node_index = self.node_index.read().map_err(|e| lock_err("node_index", e))?;
+
+        // Build a reverse lookup: NodeIndex → CellId
+        let index_to_cell: HashMap<petgraph::stable_graph::NodeIndex, CellId> = node_index
+            .iter()
+            .map(|(cell, idx)| (*idx, cell.clone()))
+            .collect();
+
+        let order = petgraph::algo::toposort(&*graph, None).map_err(|cycle| {
+            let cell_id = index_to_cell
+                .get(&cycle.node_id())
+                .map(|c| c.0.to_string())
+                .unwrap_or_else(|| "unknown".into());
+            AzulejosError::GraphCycle(cell_id)
+        })?;
+
+        Ok(order
+            .into_iter()
+            .filter_map(|idx| index_to_cell.get(&idx).cloned())
+            .collect())
+    }
 }
 
 /// Execute a parameterised SELECT and return a `Vec<Edge>`.
@@ -417,6 +441,11 @@ impl crate::GraphStore for InMemoryGraphStore {
 
     async fn list_edges(&self) -> Result<Vec<Edge>> {
         debug!("list_edges (no-op)");
+        Ok(vec![])
+    }
+
+    async fn topological_order(&self) -> Result<Vec<CellId>> {
+        debug!("topological_order (no-op → empty)");
         Ok(vec![])
     }
 }

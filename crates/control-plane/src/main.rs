@@ -26,6 +26,7 @@ async fn main() -> anyhow::Result<()> {
         graph:         Arc::new(graph::store::SqlitePetgraphStore::new(Arc::clone(&conn))?),
         messaging:     Arc::new(messaging::mailbox::InProcessMessaging::new()),
         audit:         Arc::new(audit::sqlite::SqliteAuditLog::new(Arc::clone(&conn))),
+        epoch:         Arc::new(std::sync::atomic::AtomicU64::new(0)),
     });
 
     let app = control_plane::router::build(state);

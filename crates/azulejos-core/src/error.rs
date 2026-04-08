@@ -35,6 +35,9 @@ pub enum AzulejosError {
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
 
+    #[error("graph contains a cycle at cell {0}; tick mode requires a DAG")]
+    GraphCycle(String),
+
     #[error("storage error: {0}")]
     Storage(String),
 

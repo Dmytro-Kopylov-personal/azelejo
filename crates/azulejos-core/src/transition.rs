@@ -21,7 +21,17 @@ pub struct TransitionInput {
     pub message: Option<Message>,
     /// Set when transition is triggered by a direct invocation.
     pub invocation: Option<InvocationPayload>,
+    /// Set when transition is triggered by a global tick (epoch advance).
+    /// The WASM module receives the epoch number as the `payload` in `WasmInput`.
+    pub tick: Option<TickPayload>,
     pub context: ExecutionContext,
+}
+
+/// Payload for an epoch-based tick transition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TickPayload {
+    /// The global epoch this tick advances to.
+    pub epoch: u64,
 }
 
 /// Raw payload for a direct cell invocation.

@@ -1,0 +1,226 @@
+use axum::{extract::State, Json};
+use azulejos_core::cell::CellStatus;
+use azulejos_core::ids::{ContentDigest, TraceId};
+use azulejos_core::receipt::Receipt;
+use azulejos_core::transition::{ExecutionContext, TickPayload, TransitionInput, TransitionStatus};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use crate::handlers::ApiError;
+use crate::state::AppState;
+
+// ── Response types ─────────────────────────────────────────────────────────────
+
+/// Per-cell outcome within a tick response.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CellTickResult {
+    pub cell_id: String,
+    /// Null when the cell was skipped (not Idle at tick time).
+    pub transition_id: Option<String>,
+    pub status: String,
+    /// True if the cell was skipped because it was not Idle at tick time.
+    pub skipped: bool,
+}
+
+/// Response body for `POST /tick`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TickResponse {
+    /// The epoch that was just executed.
+    pub epoch: u64,
+    /// Per-cell results in topological execution order.
+    pub results: Vec<CellTickResult>,
+}
+
+// ── Handler ───────────────────────────────────────────────────────────────────
+
+/// `POST /tick`
+///
+/// Advances the global epoch by one and executes all currently-Idle cells in
+/// topological order (sources before sinks).
+///
+/// Cells that are not Idle (Running, Terminated, Suspended) are skipped and
+/// recorded in the response with `skipped: true`.
+///
+/// Returns `409 Conflict` if the graph contains a cycle (tick requires a DAG).
+pub async fn advance_tick(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<TickResponse>, ApiError> {
+    // Atomically increment epoch — this is the epoch we are now executing.
+    let epoch = state.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+
+    // Get all cells in topological order.
+    let ordered_cell_ids = state
+        .graph
+        .topological_order()
+        .await
+        .map_err(ApiError::from)?;
+
+    // If the graph has no nodes (e.g., fresh instance), list all registered cells
+    // in arbitrary order as a fallback.
+    let cell_ids = if ordered_cell_ids.is_empty() {
+        state
+            .cell_registry
+            .list()
+            .await
+            .map_err(ApiError::from)?
+            .into_iter()
+            .map(|c| c.id)
+            .collect()
+    } else {
+        ordered_cell_ids
+    };
+
+    let mut results = Vec::with_capacity(cell_ids.len());
+    let tick_payload = TickPayload { epoch };
+
+    for cell_id in cell_ids {
+        // Attempt to claim the cell as Running. If it is not Idle, skip it.
+        if state
+            .cell_registry
+            .try_claim_running(&cell_id)
+            .await
+            .is_err()
+        {
+            results.push(CellTickResult {
+                cell_id: cell_id.0.to_string(),
+                transition_id: None,
+                status: "Skipped".into(),
+                skipped: true,
+            });
+            continue;
+        }
+
+        // Load cell and its state.
+        let cell = match state.cell_registry.get(&cell_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+                return Err(ApiError::from(e));
+            }
+        };
+
+        let current_state = match state.state_store.load(&cell_id).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+                return Err(ApiError::from(e));
+            }
+        };
+        let expected_revision = current_state.revision;
+
+        let wasm_bytes = match state.module_store.load(&cell.module_id).await {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+                return Err(ApiError::from(e));
+            }
+        };
+
+        let state_before_data = current_state.data.clone();
+
+        let transition_input = TransitionInput {
+            cell_id: cell_id.clone(),
+            state_revision_expected: expected_revision,
+            state: current_state,
+            policy: cell.policy.clone(),
+            message: None,
+            invocation: None,
+            tick: Some(tick_payload.clone()),
+            context: ExecutionContext {
+                trace_id: TraceId::new(),
+                parent_transition_id: None,
+                triggered_at: Utc::now(),
+            },
+        };
+
+        let exec_result = state.runtime.execute(transition_input, &wasm_bytes).await;
+
+        let mut result = match exec_result {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+                tracing::error!(cell_id = %cell_id, epoch = epoch, error = %e, "tick execution error");
+                results.push(CellTickResult {
+                    cell_id: cell_id.0.to_string(),
+                    transition_id: None,
+                    status: format!("Error: {e}"),
+                    skipped: false,
+                });
+                continue;
+            }
+        };
+
+        if result.status == TransitionStatus::Ok {
+            if let Err(e) = state
+                .state_store
+                .commit(
+                    &cell_id,
+                    result.state_patch.clone(),
+                    expected_revision,
+                    result.transition_id.clone(),
+                )
+                .await
+            {
+                let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+                tracing::warn!(cell_id = %cell_id, epoch = epoch, error = %e, "tick state commit failed");
+                results.push(CellTickResult {
+                    cell_id: cell_id.0.to_string(),
+                    transition_id: Some(result.transition_id.0.to_string()),
+                    status: format!("CommitFailed: {e}"),
+                    skipped: false,
+                });
+                continue;
+            }
+
+            let new_data = result
+                .state_patch
+                .apply_to_data(&state_before_data)
+                .map_err(|e| ApiError::internal(format!("tick post-patch digest error: {e}")))?;
+            result.state_after_digest = ContentDigest::of_json(&new_data)
+                .map_err(|e| ApiError::internal(format!("tick post-patch digest error: {e}")))?;
+        }
+
+        let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+
+        let output_digest = ContentDigest::of_json(&result.emitted)
+            .map_err(|e| ApiError::internal(format!("output digest error: {e}")))?;
+
+        let input_digest = ContentDigest::of_json(&tick_payload)
+            .map_err(|e| ApiError::internal(format!("tick input digest error: {e}")))?;
+
+        let receipt = Receipt {
+            transition_id: result.transition_id.clone(),
+            cell_id: cell_id.clone(),
+            module_id: cell.module_id.clone(),
+            policy_digest: cell.policy.digest.clone(),
+            input_digest,
+            output_digest,
+            state_before_digest: result.state_before_digest.clone(),
+            state_after_digest: result.state_after_digest.clone(),
+            status: result.status.clone(),
+            message_outcomes: vec![],
+            timestamp: Utc::now(),
+        };
+
+        if let Err(err) = state.audit.record_transition(&result, &receipt).await {
+            tracing::error!(
+                transition_id = %result.transition_id.0,
+                epoch = epoch,
+                error = %err,
+                "tick audit record failed"
+            );
+        }
+
+        let status_str = format!("{:?}", result.status);
+        results.push(CellTickResult {
+            cell_id: cell_id.0.to_string(),
+            transition_id: Some(result.transition_id.0.to_string()),
+            status: status_str,
+            skipped: false,
+        });
+    }
+
+    Ok(Json(TickResponse { epoch, results }))
+}

@@ -60,6 +60,7 @@ fn build_app() -> axum::Router {
         graph:         Arc::new(SqlitePetgraphStore::new(Arc::clone(&conn)).expect("graph")),
         messaging:     Arc::new(InProcessMessaging::new()),
         audit:         Arc::new(SqliteAuditLog::new(Arc::clone(&conn))),
+        epoch:         Arc::new(std::sync::atomic::AtomicU64::new(0)),
     });
     router::build(state)
 }
