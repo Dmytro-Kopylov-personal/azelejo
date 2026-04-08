@@ -2,7 +2,7 @@ use azulejos_core::error::{AzulejosError, Result};
 use azulejos_core::ids::{AuditId, CellId, ContentDigest, ModuleId, TraceId, TransitionId};
 use azulejos_core::receipt::Receipt;
 use azulejos_core::transition::{TransitionResult, TransitionStatus};
-use chrono::Utc;
+use chrono::{SecondsFormat, Utc};
 use rusqlite::OptionalExtension;
 use std::sync::{Arc, Mutex};
 use tracing::debug;
@@ -26,15 +26,7 @@ impl SqliteAuditLog {
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-fn transition_status_to_event_type(status: &TransitionStatus) -> &'static str {
-    match status {
-        TransitionStatus::Ok => "TransitionOk",
-        TransitionStatus::Failed { .. } => "TransitionFailed",
-        TransitionStatus::Panicked { .. } => "TransitionPanicked",
-        TransitionStatus::LimitExceeded { .. } => "LimitExceeded",
-        TransitionStatus::Conflict { .. } => "Conflict",
-    }
-}
+pub(crate) use crate::transition_status_to_event_type;
 
 fn parse_cell_id(s: &str) -> Result<CellId> {
     Uuid::parse_str(s)
@@ -85,7 +77,7 @@ impl crate::AuditLog for SqliteAuditLog {
         let trace_id_str = result.trace_id.0.to_string();
         let event_type = transition_status_to_event_type(&result.status);
         let payload_json = serde_json::to_string(result)?;
-        let created_at = Utc::now().to_rfc3339();
+        let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
 
         // Receipt fields
         let r_module_id = receipt.module_id.0.clone();
@@ -259,7 +251,7 @@ impl crate::AuditLog for SqliteAuditLog {
                 },
             )
             .map_err(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => AzulejosError::Internal(format!(
+                rusqlite::Error::QueryReturnedNoRows => AzulejosError::ReceiptNotFound(format!(
                     "receipt not found for transition {}",
                     transition_id_str
                 )),
@@ -311,7 +303,7 @@ impl crate::AuditLog for SqliteAuditLog {
                 },
             )
             .map_err(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => AzulejosError::Internal(format!(
+                rusqlite::Error::QueryReturnedNoRows => AzulejosError::AuditRecordNotFound(format!(
                     "audit record not found for transition {}",
                     transition_id_str
                 )),
