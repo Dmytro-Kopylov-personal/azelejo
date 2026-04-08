@@ -31,6 +31,11 @@ impl ApiError {
     pub fn internal(msg: impl Into<String>) -> Self {
         Self(StatusCode::INTERNAL_SERVER_ERROR, msg.into())
     }
+
+    pub fn locked(msg: impl Into<String>) -> Self {
+        // 423 Locked — another tick is in progress
+        Self(StatusCode::from_u16(423).unwrap(), msg.into())
+    }
 }
 
 impl IntoResponse for ApiError {

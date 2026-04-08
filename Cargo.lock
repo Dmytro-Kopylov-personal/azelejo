@@ -1491,6 +1491,8 @@ dependencies = [
  "azulejos-core",
  "base64 0.22.1",
  "chrono",
+ "hex",
+ "rusqlite",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

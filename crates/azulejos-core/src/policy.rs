@@ -1,12 +1,33 @@
 use crate::ids::{ChannelId, ContentDigest, PolicyId};
 use serde::{Deserialize, Serialize};
 
+/// The verifiable constraint fields of a `Policy`.
+///
+/// This struct contains exactly the fields that are hashed to produce
+/// `Policy::digest`. Exclude `id` and `digest` (self-referential) so that
+/// external parties can verify a receipt's `policy_digest` by:
+///
+/// 1. Read the cell's policy from the API.
+/// 2. Construct `PolicySpec` from the returned fields.
+/// 3. `ContentDigest::of_json(&spec)` — must equal the receipt's `policy_digest`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicySpec {
+    pub memory_limit_bytes: u64,
+    pub time_limit_ms: u64,
+    pub fuel_limit: u64,
+    pub mailbox_capacity: usize,
+    pub allowed_channels: Vec<ChannelId>,
+    pub state_permissions: StatePermissions,
+    pub allowed_effects: Vec<EffectKind>,
+}
+
 /// Execution constraints and permissions for a cell.
 /// Policy is content-addressed: same document → same digest.
 /// A cell's policy is immutable for its lifetime. To change policy,
 /// terminate the cell and create a new one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Policy {
+    /// Derived from `digest`; equal to `digest.0`.
     pub id: PolicyId,
     pub memory_limit_bytes: u64,
     pub time_limit_ms: u64,
@@ -18,15 +39,47 @@ pub struct Policy {
     pub allowed_channels: Vec<ChannelId>,
     pub state_permissions: StatePermissions,
     pub allowed_effects: Vec<EffectKind>,
-    /// SHA-256 of the canonical JSON serialization of this policy.
+    /// SHA-256 of `ContentDigest::of_json(&PolicySpec { .. })`.
+    /// Verifiable: reconstruct `PolicySpec` from these fields and re-hash.
     pub digest: ContentDigest,
 }
 
 impl Policy {
+    /// Build a `Policy` from its constraint fields.
+    ///
+    /// Computes `digest = ContentDigest::of_json(&PolicySpec { .. })` so that
+    /// the digest is verifiable without circular self-reference.
+    pub fn new(spec: PolicySpec) -> Result<Self, serde_json::Error> {
+        let digest = ContentDigest::of_json(&spec)?;
+        Ok(Policy {
+            id: PolicyId(digest.0.clone()),
+            memory_limit_bytes: spec.memory_limit_bytes,
+            time_limit_ms: spec.time_limit_ms,
+            fuel_limit: spec.fuel_limit,
+            mailbox_capacity: spec.mailbox_capacity,
+            allowed_channels: spec.allowed_channels,
+            state_permissions: spec.state_permissions,
+            allowed_effects: spec.allowed_effects,
+            digest,
+        })
+    }
+
+    /// Returns the `PolicySpec` (the verifiable constraint fields).
+    pub fn spec(&self) -> PolicySpec {
+        PolicySpec {
+            memory_limit_bytes: self.memory_limit_bytes,
+            time_limit_ms: self.time_limit_ms,
+            fuel_limit: self.fuel_limit,
+            mailbox_capacity: self.mailbox_capacity,
+            allowed_channels: self.allowed_channels.clone(),
+            state_permissions: self.state_permissions.clone(),
+            allowed_effects: self.allowed_effects.clone(),
+        }
+    }
+
     /// Sensible defaults for a basic worker cell.
     pub fn default_worker() -> Result<Self, serde_json::Error> {
-        let mut p = Policy {
-            id: PolicyId(String::new()),
+        Self::new(PolicySpec {
             memory_limit_bytes: 64 * 1024 * 1024, // 64 MiB
             time_limit_ms: 5_000,
             fuel_limit: 1_000_000_000,
@@ -34,12 +87,7 @@ impl Policy {
             allowed_channels: vec![],
             state_permissions: StatePermissions::ReadWrite,
             allowed_effects: vec![],
-            digest: ContentDigest(String::new()),
-        };
-        let digest = ContentDigest::of_json(&p)?;
-        p.digest = digest.clone();
-        p.id = PolicyId(digest.0);
-        Ok(p)
+        })
     }
 }
 
@@ -57,4 +105,44 @@ pub enum EffectKind {
     Metric,
     ExternalHttp,
     // Extend as needed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::ContentDigest;
+
+    #[test]
+    fn policy_digest_is_externally_verifiable() {
+        // Build a policy
+        let policy = Policy::default_worker().expect("default_worker");
+
+        // Extract just the constraint fields (no id/digest)
+        let spec = policy.spec();
+
+        // An external verifier computes the digest from the spec only
+        let recomputed = ContentDigest::of_json(&spec).expect("of_json");
+
+        assert_eq!(
+            policy.digest, recomputed,
+            "policy digest must equal SHA256(PolicySpec) — no circular self-reference"
+        );
+    }
+
+    #[test]
+    fn policy_stored_and_retrieved_digest_matches() {
+        // Simulate storing as JSON (as SQLite does) and re-reading
+        let original = Policy::default_worker().expect("default_worker");
+        let json = serde_json::to_string(&original).expect("serialize");
+        let restored: Policy = serde_json::from_str(&json).expect("deserialize");
+
+        // The restored policy's digest field must equal spec-hash of its own fields
+        let spec = restored.spec();
+        let recomputed = ContentDigest::of_json(&spec).expect("of_json");
+
+        assert_eq!(
+            restored.digest, recomputed,
+            "round-trip: restored policy digest must still verify against its spec"
+        );
+    }
 }

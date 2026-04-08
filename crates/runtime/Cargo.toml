@@ -15,3 +15,5 @@ thiserror     = { workspace = true }
 async-trait   = { workspace = true }
 anyhow        = { workspace = true }
 base64        = { workspace = true }
+rusqlite      = { workspace = true }
+hex           = { workspace = true }

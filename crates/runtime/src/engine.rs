@@ -140,8 +140,9 @@ impl crate::WasmRuntime for WasmtimeEngine {
 
         // Execute synchronously in a blocking thread, wrapped in a time-limit future
         let engine_clone = self.engine.clone();
+        let memory_limit_bytes = input.policy.memory_limit_bytes;
         let exec_future = tokio::task::spawn_blocking(move || {
-            run_in_wasm(engine_clone, module, input_json, fuel_limit)
+            run_in_wasm(engine_clone, module, input_json, fuel_limit, memory_limit_bytes)
         });
 
         let join_result = tokio::time::timeout(time_limit, exec_future).await;
@@ -197,14 +198,45 @@ impl crate::WasmRuntime for WasmtimeEngine {
     }
 }
 
+/// wasmtime `ResourceLimiter` that enforces a per-Store memory cap.
+///
+/// Wired via `Store::limiter(|state| state as &mut dyn ResourceLimiter)` so
+/// that every `memory.grow` instruction checks the budget before proceeding.
+struct MemoryLimiter {
+    limit_bytes: usize,
+}
+
+impl wasmtime::ResourceLimiter for MemoryLimiter {
+    fn memory_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> anyhow::Result<bool> {
+        Ok(desired <= self.limit_bytes)
+    }
+
+    fn table_growing(
+        &mut self,
+        _current: u32,
+        _desired: u32,
+        _maximum: Option<u32>,
+    ) -> anyhow::Result<bool> {
+        Ok(true) // no table-size limit
+    }
+}
+
 /// Run the WASM module synchronously (called inside `spawn_blocking`).
 fn run_in_wasm(
     engine: wasmtime::Engine,
     module: Arc<wasmtime::Module>,
     input_json: Vec<u8>,
     fuel_limit: u64,
+    memory_limit_bytes: u64,
 ) -> ExecOutcome {
-    let mut store = wasmtime::Store::new(&engine, ());
+    // Enforce memory limit via wasmtime ResourceLimiter.
+    let mut store = wasmtime::Store::new(&engine, MemoryLimiter { limit_bytes: memory_limit_bytes as usize });
+    store.limiter(|state| state as &mut dyn wasmtime::ResourceLimiter);
     if let Err(e) = store.set_fuel(fuel_limit) {
         return ExecOutcome::HostError(format!("set_fuel failed: {e}"));
     }
