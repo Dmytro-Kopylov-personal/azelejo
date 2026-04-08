@@ -543,6 +543,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "epoch-grid"
+version = "0.1.0"
+dependencies = [
+ "audit",
+ "axum",
+ "azulejos-core",
+ "control-plane",
+ "graph",
+ "http-body-util",
+ "messaging",
+ "runtime",
+ "rusqlite",
+ "serde_json",
+ "state-store",
+ "tokio",
+ "tower 0.4.13",
+ "tracing",
+ "tracing-subscriber",
+ "wat",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
