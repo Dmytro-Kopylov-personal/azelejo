@@ -13,6 +13,7 @@ members = [
     "examples/ping-pong",
     "examples/small-swarm",
     "examples/epoch-grid",
+    "examples/viz-3d",
     "tests/integration",
 ]
 resolver = "2"
