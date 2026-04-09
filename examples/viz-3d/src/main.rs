@@ -272,6 +272,16 @@ async fn main() -> anyhow::Result<()> {
             wasm: logger_wasm(),
             role: azulejos_core::graph::NodeRole::Gateway,
         },
+        topology::CellType {
+            name: "sensor",
+            wasm: sensor_wasm(),
+            role: azulejos_core::graph::NodeRole::Sensor,
+        },
+        topology::CellType {
+            name: "actuator",
+            wasm: actuator_wasm(),
+            role: azulejos_core::graph::NodeRole::Actuator,
+        },
     ];
     let type_names: Vec<&str> = cell_types.iter().map(|t| t.name).collect();
     println!("  Building topology: {topo_spec}  cell types: [{}] …", type_names.join(", "));
@@ -537,14 +547,12 @@ const tempV    = new THREE.Vector3();
 function getOrCreateNode(id, label, role) {
   if (nodes.has(id)) return nodes.get(id);
 
-  // Colour scheme by role:
-  //   Worker  → blue  (default)
-  //   Gateway → amber
-  //   Supervisor → magenta
   const roleColors = {
     Worker:     { base:0x001133, emissive:0x1a44ff, wire:0x0099ff },
     Gateway:    { base:0x1a0a00, emissive:0xff8800, wire:0xffaa33 },
     Supervisor: { base:0x130011, emissive:0xcc00ff, wire:0xdd44ff },
+    Sensor:     { base:0x001a0a, emissive:0x00ff88, wire:0x00cc66 },
+    Actuator:   { base:0x1a0011, emissive:0xff4488, wire:0xff6699 },
   };
   const rc = roleColors[role] || roleColors.Worker;
 
@@ -555,6 +563,11 @@ function getOrCreateNode(id, label, role) {
   const mesh = new THREE.Mesh(nodeGeo, mat);
   const wire = new THREE.LineSegments(cageGeo, new THREE.LineBasicMaterial({ color:rc.wire, transparent:true, opacity:0.35 }));
 
+  // Mailbox halo ring
+  const ringGeo = new THREE.TorusGeometry(0.52, 0.03, 8, 24);
+  const ringMat = new THREE.MeshBasicMaterial({ color:0x00ffff, transparent:true, opacity:0 });
+  const ring = new THREE.Mesh(ringGeo, ringMat);
+
   // Start at random sphere
   const r = 8, theta = Math.random()*Math.PI*2, phi = Math.acos(2*Math.random()-1);
   const px = r*Math.sin(phi)*Math.cos(theta);
@@ -562,31 +575,42 @@ function getOrCreateNode(id, label, role) {
   const pz = r*Math.cos(phi);
   mesh.position.set(px,py,pz);
   wire.position.copy(mesh.position);
-  scene.add(mesh); scene.add(wire);
+  ring.position.copy(mesh.position);
+  scene.add(mesh); scene.add(wire); scene.add(ring);
 
   const el = document.createElement('div');
   el.style.cssText='position:fixed;pointer-events:none;z-index:5;font-family:"Courier New",monospace;font-size:9px;color:rgba(0,255,255,.7);text-shadow:0 0 5px #0ff;text-align:center;white-space:pre;line-height:1.3;';
   document.body.appendChild(el);
 
-  const nd = { id, label, role: role||'Worker', mesh, wire, label_el:el, pos:{x:px,y:py,z:pz}, vel:{x:0,y:0,z:0}, count:0, tickAnim:0 };
+  const nd = { id, label, role: role||'Worker', mesh, wire, ring, label_el:el, pos:{x:px,y:py,z:pz}, vel:{x:0,y:0,z:0}, count:0, tickAnim:0, status:'Idle', mailbox_len:0, stateData:{} };
   nodes.set(id, nd);
   return nd;
 }
 
-function getOrCreateEdge(fromId, toId) {
+function edgeKindColor(kind) {
+  switch(kind) {
+    case 'MessageChannel': return { line:0x002255, arrow:0x004488, lineH:0x00ffff, arrowH:0x00ffff };
+    case 'DependsOn':      return { line:0x553300, arrow:0x775500, lineH:0xff8800, arrowH:0xff8800 };
+    case 'Supervisory':    return { line:0x330044, arrow:0x660088, lineH:0xcc00ff, arrowH:0xcc00ff };
+    default:               return { line:0x002255, arrow:0x004488, lineH:0x00ffff, arrowH:0x00ffff };
+  }
+}
+
+function getOrCreateEdge(fromId, toId, edgeKind) {
   const key = `${fromId}→${toId}`;
   if (edgeLines.has(key)) return;
 
   const nf = nodes.get(fromId), nt = nodes.get(toId);
   if (!nf || !nt) return;
 
+  const ec = edgeKindColor(edgeKind);
   const pf = nf.mesh.position.clone();
   const pt = nt.mesh.position.clone();
   const dir = new THREE.Vector3().subVectors(pt, pf).normalize();
   const start = pf.clone().addScaledVector(dir, 0.46);
   const end   = pt.clone().addScaledVector(dir, -0.58);
 
-  const lineMat = new THREE.LineBasicMaterial({ color:0x002255, transparent:true, opacity:0.5 });
+  const lineMat = new THREE.LineBasicMaterial({ color:ec.line, transparent:true, opacity:0.5 });
   const lineGeo = new THREE.BufferGeometry().setFromPoints([start, end]);
   const line = new THREE.Line(lineGeo, lineMat);
   scene.add(line);
@@ -596,12 +620,13 @@ function getOrCreateEdge(fromId, toId) {
   // B5: proper 3D perpendicular via cross-product (avoids collapse on Z-dominant edges)
   const up3 = Math.abs(dir.y) < 0.9 ? new THREE.Vector3(0,1,0) : new THREE.Vector3(1,0,0);
   const perp = new THREE.Vector3().crossVectors(dir, up3).normalize().multiplyScalar(0.1);
-  const arrowMat = new THREE.LineBasicMaterial({ color:0x004488, transparent:true, opacity:0.6 });
+  const arrowMat = new THREE.LineBasicMaterial({ color:ec.arrow, transparent:true, opacity:0.6 });
   const arrowGeo = new THREE.BufferGeometry().setFromPoints([arrowBase.clone().add(perp), end.clone(), arrowBase.clone().sub(perp), end.clone()]);
   const arrow = new THREE.LineSegments(arrowGeo, arrowMat);
   scene.add(arrow);
 
-  edgeLines.set(key, { line, arrow, lineMat, arrowMat, fromId, toId, flashAnim:0 });
+  edgeLines.set(key, { line, arrow, lineMat, arrowMat, fromId, toId, flashAnim:0,
+    baseLineColor:ec.line, baseArrowColor:ec.arrow, hlLineColor:ec.lineH, hlArrowColor:ec.arrowH });
 }
 
 // ── Force-directed simulation ─────────────────────────────────────────────────
@@ -656,6 +681,7 @@ function stepSimulation(edgeList) {
     n.pos.x += n.vel.x; n.pos.y += n.vel.y; n.pos.z += n.vel.z;
     n.mesh.position.set(n.pos.x, n.pos.y, n.pos.z);
     n.wire.position.copy(n.mesh.position);
+    n.ring.position.copy(n.mesh.position);
   }
 
   // Recompute edge geometry
@@ -686,6 +712,7 @@ window.relayout = function() {
     n.vel = {x:0,y:0,z:0};
     n.mesh.position.set(n.pos.x,n.pos.y,n.pos.z);
     n.wire.position.copy(n.mesh.position);
+    n.ring.position.copy(n.mesh.position);
   }
 };
 
@@ -702,14 +729,25 @@ async function refreshGraphState() {
     for (const nd of data.nodes) {
       seenNodes.add(nd.id);
       const n = getOrCreateNode(nd.id, nd.label, nd.role);
-      const ndCount = nd.state?.count ?? 0;
-      if (ndCount !== n.count) {
+      const ndCount = nd.state?.count ?? nd.state?.sensor_tick ?? 0;
+      n.stateData = nd.state || {};
+      n.status = nd.status || 'Idle';
+      n.mailbox_len = nd.mailbox_len || 0;
+      if (ndCount !== n.count || nd.status !== n._lastStatus) {
         n.count = ndCount;
+        n._lastStatus = nd.status;
         n.tickAnim = 0.75;
-        const c = countToColor(ndCount);
+        const c = statusToEmissive(nd.status);
         n.mesh.material.emissive.copy(c);
         n.mesh.material.emissiveIntensity = countToIntensity(ndCount);
         n.wire.material.color.copy(c);
+      }
+      // Update mailbox halo ring
+      if (n.mailbox_len > 0) {
+        n.ring.material.opacity = Math.min(0.3 + n.mailbox_len * 0.2, 1.0);
+        n.ring.material.color.setHex(0x00ffff);
+      } else {
+        n.ring.material.opacity = 0;
       }
     }
 
@@ -719,7 +757,8 @@ async function refreshGraphState() {
         // B4: dispose GPU resources before removing from scene
         n.mesh.geometry.dispose(); n.mesh.material.dispose();
         n.wire.geometry.dispose(); n.wire.material.dispose();
-        scene.remove(n.mesh); scene.remove(n.wire); n.label_el.remove(); nodes.delete(id);
+        n.ring.geometry.dispose(); n.ring.material.dispose();
+        scene.remove(n.mesh); scene.remove(n.wire); scene.remove(n.ring); n.label_el.remove(); nodes.delete(id);
       }
     }
 
@@ -728,7 +767,7 @@ async function refreshGraphState() {
     for (const e of data.edges) {
       const key = `${e.from_id}→${e.to_id}`;
       seenEdges.add(key);
-      getOrCreateEdge(e.from_id, e.to_id);
+      getOrCreateEdge(e.from_id, e.to_id, e.edge_kind);
     }
     // Remove stale edges
     for (const [key, e] of edgeLines) {
@@ -767,18 +806,25 @@ window.doTick = async function() {
   try {
     const res = await fetch('/tick', { method:'POST' });
     const data = await res.json();
-    // Flash all edges
+    // Flash only edges from cells that sent messages
+    const activeSenders = new Set(
+      (data.results || []).filter(r => r.message_outcomes?.length > 0).map(r => r.cell_id)
+    );
     let delay = 0;
     for (const [,e] of edgeLines) {
-      setTimeout(() => { e.flashAnim=1; e.lineMat.color.setHex(0x00ffff); e.arrowMat.color.setHex(0x00ffff); }, delay);
-      delay += 12;
+      if (activeSenders.size === 0 || activeSenders.has(e.fromId)) {
+        setTimeout(() => { e.flashAnim=1; e.lineMat.color.setHex(e.hlLineColor); e.arrowMat.color.setHex(e.hlArrowColor); }, delay);
+        delay += 12;
+      }
     }
-    setTimeout(() => { for (const [,e] of edgeLines) { e.lineMat.color.setHex(0x002255); e.arrowMat.color.setHex(0x004488); } }, delay+400);
+    setTimeout(() => {
+      for (const [,e] of edgeLines) { e.lineMat.color.setHex(e.baseLineColor); e.arrowMat.color.setHex(e.baseArrowColor); }
+    }, delay + 400);
     addToLog(data);
     await refreshGraphState();
     // B1: clear any prior fetch-error styling on success
     const title = document.getElementById('log-title');
-    if (title) { title.style.color=''; title.textContent='LOG'; }
+    if (title) { title.style.color=''; title.textContent='◈ AUDIT STREAM'; }
   } catch(err) {
     // B1: show tick errors in the log panel
     const title = document.getElementById('log-title');
@@ -832,8 +878,8 @@ function updateLabels() {
     const y = (tempV.y*-.5+.5)*innerHeight;
     n.label_el.style.left = (x-18)+'px';
     n.label_el.style.top  = (y+22)+'px';
-    n.label_el.textContent = `${n.label}\n${n.role}\n${n.count}`;
-    const c = countToColor(n.count);
+    n.label_el.textContent = `${n.label}\n${n.role}\n${n.status||'Idle'}`;
+    const c = statusToEmissive(n.status || 'Idle');
     n.label_el.style.color = `rgb(${(c.r*255)|0},${(c.g*255)|0},${(c.b*255)|0})`;
   }
 }
@@ -861,6 +907,8 @@ function animate() {
       n.tickAnim *= .82;
     } else { n.tickAnim=0; n.mesh.scale.setScalar(1); n.wire.scale.setScalar(1); }
     n.wire.rotation.x = t*.18; n.wire.rotation.y = t*.22;
+    n.ring.position.copy(n.mesh.position);
+    n.ring.rotation.z = t*.4;
   }
 
   // Edge flash decay
@@ -885,6 +933,40 @@ window.addEventListener('resize', () => {
 refreshGraphState();
 // B3: fixed-interval polling, decoupled from frame rate
 setInterval(refreshGraphState, 1500);
+
+// ── Node click inspector ──────────────────────────────────────────────────────
+const raycaster = new THREE.Raycaster();
+const mouse = new THREE.Vector2();
+window.addEventListener('click', (ev) => {
+  mouse.x = (ev.clientX / innerWidth) * 2 - 1;
+  mouse.y = -(ev.clientY / innerHeight) * 2 + 1;
+  raycaster.setFromCamera(mouse, camera);
+  const meshes = [...nodes.values()].map(n => n.mesh);
+  const hits = raycaster.intersectObjects(meshes);
+  if (hits.length > 0) {
+    const hit = hits[0].object;
+    const nd = [...nodes.values()].find(n => n.mesh === hit);
+    if (nd) showInspector(nd);
+  }
+});
+
+function showInspector(nd) {
+  document.getElementById('log-panel').style.display = 'none';
+  const insp = document.getElementById('inspector');
+  insp.style.display = '';
+  const stateRows = Object.entries(nd.stateData || {}).map(([k,v]) =>
+    `<div style="display:flex;justify-content:space-between;border-bottom:1px solid rgba(255,255,255,.05);padding:2px 0"><span style="color:#888">${k}</span><span style="color:#0f8">${JSON.stringify(v)}</span></div>`
+  ).join('') || '<div style="color:#444">— empty state —</div>';
+  document.getElementById('insp-body').innerHTML = `
+    <div style="color:#0ff;font-size:9px;margin-bottom:8px;word-break:break-all">${nd.id}</div>
+    <div style="margin-bottom:2px"><span style="color:#555">ROLE</span> <span style="color:#fff">${nd.role}</span></div>
+    <div style="margin-bottom:2px"><span style="color:#555">STATUS</span> <span style="color:#ff0">${nd.status||'?'}</span></div>
+    <div style="margin-bottom:8px"><span style="color:#555">MAILBOX</span> <span style="color:#0ff">${nd.mailbox_len||0}</span></div>
+    <div style="color:#555;font-size:9px;letter-spacing:2px;margin-bottom:4px">STATE</div>
+    ${stateRows}
+  `;
+}
+
 animate();
 </script>
 </body>

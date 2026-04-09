@@ -2,13 +2,14 @@
 //!
 //! Select a topology via the `TOPOLOGY` environment variable:
 //!
-//! | Value           | Description                              |
-//! |-----------------|------------------------------------------|
-//! | `grid` (default)| 5×5 row-major DAG; alternating types     |
-//! | `grid:RxC`      | R×C grid, e.g. `grid:3x4`               |
-//! | `ring:N`        | N nodes alternating two types            |
-//! | `star:N`        | Gateway hub + N Worker spokes            |
-//! | `chain:N`       | N nodes; first is Gateway, rest Worker   |
+//! | Value              | Description                                      |
+//! |--------------------|--------------------------------------------------|
+//! | `grid` (default)   | 5×5 row-major DAG; alternating types             |
+//! | `grid:RxC`         | R×C grid, e.g. `grid:3x4`                       |
+//! | `ring:N`           | N nodes alternating two types                    |
+//! | `star:N`           | Gateway hub + N Worker spokes                    |
+//! | `chain:N`          | N nodes; first is Gateway, rest Worker           |
+//! | `pipeline[:N]`     | Sensor → Worker(s) → Actuator linear chain       |
 //!
 //! Multiple cell types are supported via [`CellType`]. Each topology assigns
 //! types by structural position (hub vs. spoke, even vs. odd index, etc.).
@@ -76,8 +77,12 @@ async fn build(
             let n = parse_single(args, 6)?;
             build_chain(app, types, n).await
         }
+        "pipeline" => {
+            let n = parse_single(args, 5)?;
+            build_pipeline(app, types, n).await
+        }
         other => anyhow::bail!(
-            "unknown topology '{other}'. Valid: grid[:RxC], ring[:N], star[:N], chain[:N]"
+            "unknown topology '{other}'. Valid: grid[:RxC], ring[:N], star[:N], chain[:N], pipeline[:N]"
         ),
     }
 }
@@ -292,6 +297,38 @@ async fn build_chain(
     }
     Ok(TopologyInfo {
         description: format!("chain of {n} nodes"),
+        node_count: n,
+        edge_count: n.saturating_sub(1),
+    })
+}
+
+/// Pipeline: Sensor → Worker(s) → Actuator linear chain.
+/// Roles are determined by position: index 0 = Sensor, index n-1 = Actuator, rest = Worker.
+/// The WAT module is picked round-robin from `types`, but the role is overridden by position.
+async fn build_pipeline(
+    app: Arc<control_plane::state::AppState>,
+    types: Vec<CellType>,
+    n: usize,
+) -> anyhow::Result<TopologyInfo> {
+    anyhow::ensure!(n >= 2, "pipeline requires at least 2 nodes");
+    let ids = prepare_types(&app, &types).await?;
+    let mut cells = Vec::new();
+    for i in 0..n {
+        let (mid, _) = pick(&types, &ids, i);
+        let role = if i == 0 {
+            azulejos_core::graph::NodeRole::Sensor
+        } else if i == n - 1 {
+            azulejos_core::graph::NodeRole::Actuator
+        } else {
+            azulejos_core::graph::NodeRole::Worker
+        };
+        cells.push(create_cell(&app, &mid, role).await?);
+    }
+    for i in 0..n.saturating_sub(1) {
+        add_edge(&app, cells[i].clone(), cells[i + 1].clone()).await?;
+    }
+    Ok(TopologyInfo {
+        description: format!("pipeline of {n} nodes (Sensor→Worker×{}→Actuator)", n.saturating_sub(2)),
         node_count: n,
         edge_count: n.saturating_sub(1),
     })
