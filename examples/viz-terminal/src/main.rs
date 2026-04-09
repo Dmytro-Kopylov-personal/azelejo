@@ -9,11 +9,13 @@
 //!   Q / Esc   — quit
 //!
 //! Topology (same as viz-3d):
-//!   TOPOLOGY=grid[:RxC]  (default grid:5x5)
+//!   TOPOLOGY=grid[:RxC]          (default grid:5x5)
 //!   TOPOLOGY=ring[:N]
 //!   TOPOLOGY=star[:N]
 //!   TOPOLOGY=chain[:N]
 //!   TOPOLOGY=pipeline[:N]
+//!   TOPOLOGY=watchdog[:N]        (default 3 workers)
+//!   TOPOLOGY=assembly-line[:N]   (default 3 stages)
 
 mod topology;
 
