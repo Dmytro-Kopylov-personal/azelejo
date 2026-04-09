@@ -2,15 +2,21 @@
 //!
 //! Topology-agnostic: reads whatever cells and edges exist in the running
 //! control-plane and visualizes them with a force-directed 3D layout.
-//! The demo ships a 5×5 grid as a default example, but any topology you
-//! register via the API is rendered automatically on the next poll cycle.
+//!
+//! Select the startup topology with the `TOPOLOGY` env var (default: `grid`):
+//!   `grid[:RxC]`  — row-major DAG (default 5×5)
+//!   `ring[:N]`    — directed ring
+//!   `star[:N]`    — hub + N spokes
+//!   `chain[:N]`   — linear chain
 //!
 //! Run with:
 //!   cargo run -p viz-3d
+//!   TOPOLOGY=ring:8 cargo run -p viz-3d
+
+mod topology;
 
 use std::sync::Arc;
 
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -142,90 +148,6 @@ async fn tick_step(State(viz): State<Arc<VizState>>) -> Response {
     }
 }
 
-// ── Default 5×5 grid topology setup ──────────────────────────────────────────
-//
-// Creates the example topology on startup. Replace or extend this to create
-// any topology you want — the visualizer will pick it up automatically.
-
-async fn setup_example_topology(app: Arc<control_plane::state::AppState>) -> anyhow::Result<()> {
-    const ROWS: usize = 5;
-    const COLS: usize = 5;
-
-    let wasm = counter_wasm();
-
-    // Upload the WASM module directly via the handler
-    let (_, Json(mod_json)) = control_plane::handlers::modules::upload_module(
-        axum::extract::State(Arc::clone(&app)),
-        Bytes::from(wasm),
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("upload_module: {}", e.into_response().status()))?;
-    let module_id_str = mod_json["module_id"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("missing module_id in upload response"))?
-        .to_string();
-
-    let policy = azulejos_core::Policy::default_worker()
-        .map_err(|e| anyhow::anyhow!("default_worker policy: {e}"))?;
-    let module_id = azulejos_core::ids::ModuleId(module_id_str);
-    let mut grid: Vec<Vec<String>> = Vec::new();
-
-    for _row in 0..ROWS {
-        let mut row_vec = Vec::new();
-        for _col in 0..COLS {
-            let req = azulejos_core::cell::CreateCellRequest {
-                module_id: module_id.clone(),
-                policy: policy.clone(),
-                role: azulejos_core::graph::NodeRole::Worker,
-                initial_state: None,
-            };
-            let (_, Json(cell_json)) = control_plane::handlers::cells::create_cell(
-                axum::extract::State(Arc::clone(&app)),
-                axum::Json(req),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("create_cell: {}", e.into_response().status()))?;
-            let cell_id = cell_json["cell_id"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("missing cell_id in create_cell response"))?
-                .to_string();
-            row_vec.push(cell_id);
-        }
-        grid.push(row_vec);
-    }
-
-    // Row-major DAG: right + down edges
-    for row in 0..ROWS {
-        for col in 0..COLS {
-            for (tr, tc) in [
-                (row, col.wrapping_add(1)),
-                (row.wrapping_add(1), col),
-            ] {
-                if tr < ROWS && tc < COLS {
-                    let from = azulejos_core::ids::CellId(
-                        uuid::Uuid::parse_str(&grid[row][col])
-                            .map_err(|e| anyhow::anyhow!("invalid cell uuid: {e}"))?,
-                    );
-                    let to = azulejos_core::ids::CellId(
-                        uuid::Uuid::parse_str(&grid[tr][tc])
-                            .map_err(|e| anyhow::anyhow!("invalid cell uuid: {e}"))?,
-                    );
-                    let kind = azulejos_core::graph::EdgeKind::MessageChannel {
-                        channels: vec![azulejos_core::ids::ChannelId("tick".to_string())],
-                        direction: azulejos_core::graph::EdgeDirection::Unidirectional,
-                    };
-                    app.graph
-                        .add_edge(from, to, kind)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("add_edge: {e}"))?;
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 #[tokio::main]
@@ -242,8 +164,6 @@ async fn main() -> anyhow::Result<()> {
     println!("║   ⬡  AZULEJOS  —  3D  CELL  GRAPH  VISUALIZER  ⬡   ║");
     println!("╚══════════════════════════════════════════════════════╝");
     println!();
-    println!("  Building example 5×5 topology (swap setup_example_topology()");
-    println!("  for any topology you want — the viz picks it up live)...");
 
     let conn = rusqlite::Connection::open(":memory:")?;
     state_store::schema::apply_schema(&conn)?;
@@ -263,8 +183,10 @@ async fn main() -> anyhow::Result<()> {
         tick_lock:     Arc::new(tokio::sync::Mutex::new(())),
     });
 
-    setup_example_topology(Arc::clone(&app_state)).await?;
-    println!("  ✅  25 cells + 40 edges ready");
+    let topo_spec = std::env::var("TOPOLOGY").unwrap_or_else(|_| "grid".to_string());
+    println!("  Building topology: {topo_spec} …");
+    let info = topology::build_from_env(Arc::clone(&app_state), counter_wasm()).await?;
+    println!("  ✅  {} ({} nodes, {} edges)", info.description, info.node_count, info.edge_count);
 
     let viz = Arc::new(VizState { app: Arc::clone(&app_state) });
 
