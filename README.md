@@ -24,6 +24,20 @@ Current focus:
 
 ---
 
+## Documentation
+
+| Guide | Description |
+|-------|-------------|
+| [docs/quickstart.md](docs/quickstart.md) | 5-minute end-to-end walkthrough: compile a WASM module, create a cell, run a tick |
+| [docs/guide-wasm-modules.md](docs/guide-wasm-modules.md) | Full WASM ABI contract — `memory`/`alloc`/`run` exports, `WasmInput`/`WasmOutput`, limits |
+| [docs/guide-cells.md](docs/guide-cells.md) | `CreateCellRequest`, `NodeRole` semantics, `Policy` design, invoke vs tick |
+| [docs/guide-topologies.md](docs/guide-topologies.md) | `EdgeKind` variants, building grid/ring/star/chain topologies, tick constraints |
+| [docs/guide-state.md](docs/guide-state.md) | `StateValue`, `PatchOp` semantics, digest verification, receipt walkthrough |
+| [docs/api-reference.md](docs/api-reference.md) | Complete HTTP API reference — all endpoints, schemas, status codes, curl examples |
+| [docs/architecture.md](docs/architecture.md) | Architecture whitepaper — concepts, execution model, trust model |
+
+---
+
 ## Goals
 
 The first implementation should prove a small number of important ideas.
