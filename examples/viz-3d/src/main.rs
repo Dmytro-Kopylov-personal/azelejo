@@ -23,8 +23,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
 
-// ── WAT counter module ────────────────────────────────────────────────────────
+// ── WAT cell modules ──────────────────────────────────────────────────────────
 
+/// Counter cell: increments state["count"] on every tick.
 fn counter_wasm() -> Vec<u8> {
     let output = r#"{"ops":[{"op":"increment","key":"count","delta":1}],"logs":["tick"]}"#;
     let len = output.len();
@@ -38,6 +39,23 @@ fn counter_wasm() -> Vec<u8> {
 )"#
     );
     wat::parse_str(&wat).expect("counter WAT must compile")
+}
+
+/// Logger cell: emits a log line each tick but never modifies state.
+/// Used for Gateway/Supervisor nodes in mixed topologies.
+fn logger_wasm() -> Vec<u8> {
+    let output = r#"{"ops":[],"logs":["observed tick"]}"#;
+    let len = output.len();
+    let escaped = output.replace('\\', "\\\\").replace('"', "\\\"");
+    let wat = format!(
+        r#"(module
+  (memory (export "memory") 2)
+  (data (i32.const 0) "{escaped}")
+  (func (export "alloc") (param i32) (result i32) i32.const 65536)
+  (func (export "run")   (param i32) (param i32) (result i64) i64.const {len})
+)"#
+    );
+    wat::parse_str(&wat).expect("logger WAT must compile")
 }
 
 // ── Shared viz state ──────────────────────────────────────────────────────────
@@ -59,6 +77,7 @@ struct GraphStateResponse {
 struct NodeInfo {
     id: String,
     label: String,
+    role: String,
     state: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
@@ -103,7 +122,8 @@ async fn graph_state(State(viz): State<Arc<VizState>>) -> Json<GraphStateRespons
             };
         // Short UUID prefix as label (topology-agnostic)
         let label = cell.id.0.to_string()[..8].to_string();
-        nodes.push(NodeInfo { id: cell.id.0.to_string(), label, state: state_map });
+        let role = format!("{:?}", cell.role);
+        nodes.push(NodeInfo { id: cell.id.0.to_string(), label, role, state: state_map });
     }
 
     // List all graph edges
@@ -184,8 +204,21 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let topo_spec = std::env::var("TOPOLOGY").unwrap_or_else(|_| "grid".to_string());
-    println!("  Building topology: {topo_spec} …");
-    let info = topology::build_from_env(Arc::clone(&app_state), counter_wasm()).await?;
+    let cell_types = vec![
+        topology::CellType {
+            name: "counter",
+            wasm: counter_wasm(),
+            role: azulejos_core::graph::NodeRole::Worker,
+        },
+        topology::CellType {
+            name: "logger",
+            wasm: logger_wasm(),
+            role: azulejos_core::graph::NodeRole::Gateway,
+        },
+    ];
+    let type_names: Vec<&str> = cell_types.iter().map(|t| t.name).collect();
+    println!("  Building topology: {topo_spec}  cell types: [{}] …", type_names.join(", "));
+    let info = topology::build_from_env(Arc::clone(&app_state), cell_types).await?;
     println!("  ✅  {} ({} nodes, {} edges)", info.description, info.node_count, info.edge_count);
 
     let viz = Arc::new(VizState { app: Arc::clone(&app_state) });
@@ -428,15 +461,26 @@ const nodeGeo  = new THREE.IcosahedronGeometry(0.38, 2);
 const cageGeo  = new THREE.EdgesGeometry(new THREE.IcosahedronGeometry(0.41, 2));
 const tempV    = new THREE.Vector3();
 
-function getOrCreateNode(id, label) {
+function getOrCreateNode(id, label, role) {
   if (nodes.has(id)) return nodes.get(id);
 
+  // Colour scheme by role:
+  //   Worker  → blue  (default)
+  //   Gateway → amber
+  //   Supervisor → magenta
+  const roleColors = {
+    Worker:     { base:0x001133, emissive:0x1a44ff, wire:0x0099ff },
+    Gateway:    { base:0x1a0a00, emissive:0xff8800, wire:0xffaa33 },
+    Supervisor: { base:0x130011, emissive:0xcc00ff, wire:0xdd44ff },
+  };
+  const rc = roleColors[role] || roleColors.Worker;
+
   const mat = new THREE.MeshStandardMaterial({
-    color:0x001133, emissive:new THREE.Color(0x1a44ff), emissiveIntensity:0.5,
+    color:rc.base, emissive:new THREE.Color(rc.emissive), emissiveIntensity:0.5,
     metalness:0.4, roughness:0.3
   });
   const mesh = new THREE.Mesh(nodeGeo, mat);
-  const wire = new THREE.LineSegments(cageGeo, new THREE.LineBasicMaterial({ color:0x0099ff, transparent:true, opacity:0.35 }));
+  const wire = new THREE.LineSegments(cageGeo, new THREE.LineBasicMaterial({ color:rc.wire, transparent:true, opacity:0.35 }));
 
   // Start at random sphere
   const r = 8, theta = Math.random()*Math.PI*2, phi = Math.acos(2*Math.random()-1);
@@ -451,7 +495,7 @@ function getOrCreateNode(id, label) {
   el.style.cssText='position:fixed;pointer-events:none;z-index:5;font-family:"Courier New",monospace;font-size:9px;color:rgba(0,255,255,.7);text-shadow:0 0 5px #0ff;text-align:center;white-space:pre;line-height:1.3;';
   document.body.appendChild(el);
 
-  const nd = { id, label, mesh, wire, label_el:el, pos:{x:px,y:py,z:pz}, vel:{x:0,y:0,z:0}, count:0, tickAnim:0 };
+  const nd = { id, label, role: role||'Worker', mesh, wire, label_el:el, pos:{x:px,y:py,z:pz}, vel:{x:0,y:0,z:0}, count:0, tickAnim:0 };
   nodes.set(id, nd);
   return nd;
 }
@@ -584,7 +628,7 @@ async function refreshGraphState() {
     const seenNodes = new Set();
     for (const nd of data.nodes) {
       seenNodes.add(nd.id);
-      const n = getOrCreateNode(nd.id, nd.label);
+      const n = getOrCreateNode(nd.id, nd.label, nd.role);
       const ndCount = nd.state?.count ?? 0;
       if (ndCount !== n.count) {
         n.count = ndCount;
@@ -715,7 +759,7 @@ function updateLabels() {
     const y = (tempV.y*-.5+.5)*innerHeight;
     n.label_el.style.left = (x-18)+'px';
     n.label_el.style.top  = (y+22)+'px';
-    n.label_el.textContent = `${n.label}\n${n.count}`;
+    n.label_el.textContent = `${n.label}\n${n.role}\n${n.count}`;
     const c = countToColor(n.count);
     n.label_el.style.color = `rgb(${(c.r*255)|0},${(c.g*255)|0},${(c.b*255)|0})`;
   }
