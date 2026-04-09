@@ -9,18 +9,13 @@
 //!   cargo run -p viz-3d
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
-use axum::body::Body;
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{Request, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use http_body_util::BodyExt;
 use serde::Serialize;
-use serde_json::{Value, json};
-use tower::ServiceExt;
 
 // ── WAT counter module ────────────────────────────────────────────────────────
 
@@ -58,7 +53,7 @@ struct GraphStateResponse {
 struct NodeInfo {
     id: String,
     label: String,
-    count: i64,
+    state: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -82,19 +77,27 @@ async fn graph_state(State(viz): State<Arc<VizState>>) -> Json<GraphStateRespons
         Err(_) => return Json(GraphStateResponse { epoch, nodes: vec![], edges: vec![] }),
     };
 
-    // For each cell, load its current state and extract `count`
+    // Load all cell states concurrently
+    let state_futs: Vec<_> = cells
+        .iter()
+        .map(|cell| viz.app.state_store.load(&cell.id))
+        .collect();
+    let state_results = futures::future::join_all(state_futs).await;
+
     let mut nodes = Vec::new();
-    for cell in &cells {
-        let count = match viz.app.state_store.load(&cell.id).await {
-            Ok(state) => match state.data.get("count") {
-                Some(azulejos_core::state::StateValue::Int(n)) => *n,
-                _ => 0,
-            },
-            Err(_) => 0,
-        };
+    for (cell, state_result) in cells.iter().zip(state_results) {
+        let state_map: std::collections::BTreeMap<String, serde_json::Value> =
+            match state_result {
+                Ok(s) => s
+                    .data
+                    .into_iter()
+                    .map(|(k, v)| (k, state_value_to_json(v)))
+                    .collect(),
+                Err(_) => Default::default(),
+            };
         // Short UUID prefix as label (topology-agnostic)
         let label = cell.id.0.to_string()[..8].to_string();
-        nodes.push(NodeInfo { id: cell.id.0.to_string(), label, count });
+        nodes.push(NodeInfo { id: cell.id.0.to_string(), label, state: state_map });
     }
 
     // List all graph edges
@@ -112,20 +115,30 @@ async fn graph_state(State(viz): State<Arc<VizState>>) -> Json<GraphStateRespons
     Json(GraphStateResponse { epoch, nodes, edges })
 }
 
+fn state_value_to_json(v: azulejos_core::state::StateValue) -> serde_json::Value {
+    use azulejos_core::state::StateValue;
+    match v {
+        StateValue::Bool(b)  => serde_json::Value::Bool(b),
+        StateValue::Int(n)   => serde_json::Value::Number(n.into()),
+        StateValue::Float(f) => serde_json::Number::from_f64(f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        StateValue::Text(s)  => serde_json::Value::String(s),
+        StateValue::List(l)  => serde_json::Value::Array(l.into_iter().map(state_value_to_json).collect()),
+        StateValue::Map(m)   => serde_json::Value::Object(
+            m.into_iter().map(|(k, v)| (k, state_value_to_json(v))).collect()
+        ),
+    }
+}
+
 async fn tick_step(State(viz): State<Arc<VizState>>) -> Response {
-    let req = Request::builder()
-        .method("POST")
-        .uri("/tick")
-        .body(Body::empty())
-        .unwrap();
-    let cp = control_plane::router::build(Arc::clone(&viz.app));
-    match cp.oneshot(req).await {
-        Ok(resp) => {
-            let (parts, body) = resp.into_parts();
-            let bytes = body.collect().await.unwrap_or_default().to_bytes();
-            (parts.status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
-        }
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    match control_plane::handlers::tick::advance_tick(
+        axum::extract::State(Arc::clone(&viz.app)),
+    )
+    .await
+    {
+        Ok(json_resp) => json_resp.into_response(),
+        Err(e) => e.into_response(),
     }
 }
 
@@ -134,43 +147,49 @@ async fn tick_step(State(viz): State<Arc<VizState>>) -> Response {
 // Creates the example topology on startup. Replace or extend this to create
 // any topology you want — the visualizer will pick it up automatically.
 
-async fn setup_example_topology(app: Arc<control_plane::state::AppState>) {
+async fn setup_example_topology(app: Arc<control_plane::state::AppState>) -> anyhow::Result<()> {
     const ROWS: usize = 5;
     const COLS: usize = 5;
 
     let wasm = counter_wasm();
-    let cp = control_plane::router::build(Arc::clone(&app));
-    let resp = cp.oneshot(
-        Request::builder()
-            .method("POST").uri("/modules")
-            .header("content-type", "application/octet-stream")
-            .body(Body::from(wasm)).unwrap()
-    ).await.unwrap();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let mod_json: Value = serde_json::from_slice(&body).unwrap();
-    let module_id = mod_json["module_id"].as_str().unwrap().to_string();
 
-    let policy = azulejos_core::Policy::default_worker().unwrap();
+    // Upload the WASM module directly via the handler
+    let (_, Json(mod_json)) = control_plane::handlers::modules::upload_module(
+        axum::extract::State(Arc::clone(&app)),
+        Bytes::from(wasm),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("upload_module: {}", e.into_response().status()))?;
+    let module_id_str = mod_json["module_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing module_id in upload response"))?
+        .to_string();
+
+    let policy = azulejos_core::Policy::default_worker()
+        .map_err(|e| anyhow::anyhow!("default_worker policy: {e}"))?;
+    let module_id = azulejos_core::ids::ModuleId(module_id_str);
     let mut grid: Vec<Vec<String>> = Vec::new();
 
     for _row in 0..ROWS {
         let mut row_vec = Vec::new();
         for _col in 0..COLS {
-            let payload = json!({
-                "module_id": module_id,
-                "role": "Worker",
-                "policy": policy,
-            });
-            let cp = control_plane::router::build(Arc::clone(&app));
-            let resp = cp.oneshot(
-                Request::builder()
-                    .method("POST").uri("/cells")
-                    .header("content-type", "application/json")
-                    .body(Body::from(payload.to_string())).unwrap()
-            ).await.unwrap();
-            let body = resp.into_body().collect().await.unwrap().to_bytes();
-            let cell_json: Value = serde_json::from_slice(&body).unwrap();
-            row_vec.push(cell_json["cell_id"].as_str().unwrap().to_string());
+            let req = azulejos_core::cell::CreateCellRequest {
+                module_id: module_id.clone(),
+                policy: policy.clone(),
+                role: azulejos_core::graph::NodeRole::Worker,
+                initial_state: None,
+            };
+            let (_, Json(cell_json)) = control_plane::handlers::cells::create_cell(
+                axum::extract::State(Arc::clone(&app)),
+                axum::Json(req),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("create_cell: {}", e.into_response().status()))?;
+            let cell_id = cell_json["cell_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing cell_id in create_cell response"))?
+                .to_string();
+            row_vec.push(cell_id);
         }
         grid.push(row_vec);
     }
@@ -183,29 +202,40 @@ async fn setup_example_topology(app: Arc<control_plane::state::AppState>) {
                 (row.wrapping_add(1), col),
             ] {
                 if tr < ROWS && tc < COLS {
-                    let payload = json!({
-                        "from": grid[row][col],
-                        "to":   grid[tr][tc],
-                        "kind": {"type":"message_channel","channels":["tick"],"direction":"Unidirectional"}
-                    });
-                    let cp = control_plane::router::build(Arc::clone(&app));
-                    let _ = cp.oneshot(
-                        Request::builder()
-                            .method("POST").uri("/graph/edges")
-                            .header("content-type", "application/json")
-                            .body(Body::from(payload.to_string())).unwrap()
-                    ).await;
+                    let from = azulejos_core::ids::CellId(
+                        uuid::Uuid::parse_str(&grid[row][col])
+                            .map_err(|e| anyhow::anyhow!("invalid cell uuid: {e}"))?,
+                    );
+                    let to = azulejos_core::ids::CellId(
+                        uuid::Uuid::parse_str(&grid[tr][tc])
+                            .map_err(|e| anyhow::anyhow!("invalid cell uuid: {e}"))?,
+                    );
+                    let kind = azulejos_core::graph::EdgeKind::MessageChannel {
+                        channels: vec![azulejos_core::ids::ChannelId("tick".to_string())],
+                        direction: azulejos_core::graph::EdgeDirection::Unidirectional,
+                    };
+                    app.graph
+                        .add_edge(from, to, kind)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("add_edge: {e}"))?;
                 }
             }
         }
     }
+
+    Ok(())
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt().with_env_filter("warn").init();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"))
+        )
+        .init();
 
     println!();
     println!("╔══════════════════════════════════════════════════════╗");
@@ -229,11 +259,11 @@ async fn main() -> anyhow::Result<()> {
         graph:         Arc::new(graph::store::SqlitePetgraphStore::new(Arc::clone(&conn))?),
         messaging:     Arc::new(messaging::mailbox::InProcessMessaging::new()),
         audit:         Arc::new(audit::sqlite::SqliteAuditLog::new(Arc::clone(&conn))),
-        epoch:         Arc::new(AtomicU64::new(0)),
+        epoch:         Arc::new(std::sync::atomic::AtomicU64::new(0)),
         tick_lock:     Arc::new(tokio::sync::Mutex::new(())),
     });
 
-    setup_example_topology(Arc::clone(&app_state)).await;
+    setup_example_topology(Arc::clone(&app_state)).await?;
     println!("  ✅  25 cells + 40 edges ready");
 
     let viz = Arc::new(VizState { app: Arc::clone(&app_state) });
@@ -244,7 +274,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/tick", post(tick_step))
         .with_state(viz);
 
-    let port = 7777u16;
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(7777);
     println!();
     println!("  ┌─────────────────────────────────────────────────┐");
     println!("  │  Server ready → http://localhost:{port}           │");
@@ -256,9 +289,13 @@ async fn main() -> anyhow::Result<()> {
 
     tokio::spawn(async move {
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-        let _ = std::process::Command::new("open")
-            .arg(format!("http://localhost:{port}"))
-            .spawn();
+        let url = format!("http://localhost:{port}");
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("open").arg(&url).spawn();
+        #[cfg(target_os = "linux")]
+        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+        #[cfg(target_os = "windows")]
+        let _ = std::process::Command::new("cmd").args(["/c", "start", &url]).spawn();
     });
 
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
@@ -517,7 +554,9 @@ function getOrCreateEdge(fromId, toId) {
 
   const arrowLen = 0.22;
   const arrowBase = end.clone().addScaledVector(dir, -arrowLen);
-  const perp = new THREE.Vector3(-dir.y, dir.x, 0).normalize().multiplyScalar(0.1);
+  // B5: proper 3D perpendicular via cross-product (avoids collapse on Z-dominant edges)
+  const up3 = Math.abs(dir.y) < 0.9 ? new THREE.Vector3(0,1,0) : new THREE.Vector3(1,0,0);
+  const perp = new THREE.Vector3().crossVectors(dir, up3).normalize().multiplyScalar(0.1);
   const arrowMat = new THREE.LineBasicMaterial({ color:0x004488, transparent:true, opacity:0.6 });
   const arrowGeo = new THREE.BufferGeometry().setFromPoints([arrowBase.clone().add(perp), end.clone(), arrowBase.clone().sub(perp), end.clone()]);
   const arrow = new THREE.LineSegments(arrowGeo, arrowMat);
@@ -594,7 +633,8 @@ function rebuildEdgeGeometry() {
     const end   = pt.clone().addScaledVector(dir, -0.58);
     e.line.geometry.setFromPoints([start, end]);
     const arrowLen=0.22, arrowBase=end.clone().addScaledVector(dir,-arrowLen);
-    const perp=new THREE.Vector3(-dir.y,dir.x,0).normalize().multiplyScalar(0.1);
+    const up3r=Math.abs(dir.y)<0.9?new THREE.Vector3(0,1,0):new THREE.Vector3(1,0,0);
+    const perp=new THREE.Vector3().crossVectors(dir,up3r).normalize().multiplyScalar(0.1);
     e.arrow.geometry.setFromPoints([arrowBase.clone().add(perp),end.clone(),arrowBase.clone().sub(perp),end.clone()]);
   }
 }
@@ -623,12 +663,13 @@ async function refreshGraphState() {
     for (const nd of data.nodes) {
       seenNodes.add(nd.id);
       const n = getOrCreateNode(nd.id, nd.label);
-      if (nd.count !== n.count) {
-        n.count = nd.count;
+      const ndCount = nd.state?.count ?? 0;
+      if (ndCount !== n.count) {
+        n.count = ndCount;
         n.tickAnim = 0.75;
-        const c = countToColor(nd.count);
+        const c = countToColor(ndCount);
         n.mesh.material.emissive.copy(c);
-        n.mesh.material.emissiveIntensity = countToIntensity(nd.count);
+        n.mesh.material.emissiveIntensity = countToIntensity(ndCount);
         n.wire.material.color.copy(c);
       }
     }
@@ -636,6 +677,9 @@ async function refreshGraphState() {
     // Remove nodes that no longer exist
     for (const [id, n] of nodes) {
       if (!seenNodes.has(id)) {
+        // B4: dispose GPU resources before removing from scene
+        n.mesh.geometry.dispose(); n.mesh.material.dispose();
+        n.wire.geometry.dispose(); n.wire.material.dispose();
         scene.remove(n.mesh); scene.remove(n.wire); n.label_el.remove(); nodes.delete(id);
       }
     }
@@ -650,6 +694,9 @@ async function refreshGraphState() {
     // Remove stale edges
     for (const [key, e] of edgeLines) {
       if (!seenEdges.has(key)) {
+        // B4: dispose GPU resources before removing from scene
+        e.line.geometry.dispose(); e.line.material.dispose();
+        e.arrow.geometry.dispose(); e.arrow.material.dispose();
         scene.remove(e.line); scene.remove(e.arrow); edgeLines.delete(key);
       }
     }
@@ -657,7 +704,19 @@ async function refreshGraphState() {
 
     document.getElementById('node-count').textContent =
       `${data.nodes.length} NODES  ${data.edges.length} EDGES`;
-  } catch(e) {}
+
+    // B2: restart force sim when topology changes
+    const newNodeCount = data.nodes.length, newEdgeCount = data.edges.length;
+    if (newNodeCount !== refreshGraphState._prevNodes || newEdgeCount !== refreshGraphState._prevEdges) {
+      refreshGraphState._prevNodes = newNodeCount;
+      refreshGraphState._prevEdges = newEdgeCount;
+      if (newNodeCount > 0) relayout();
+    }
+  } catch(err) {
+    // B1: surface errors in the log panel instead of silently dropping them
+    const title = document.getElementById('log-title');
+    if (title) { title.style.color='#ff4444'; title.textContent = `FETCH ERROR: ${err.message}`; }
+  }
 }
 
 // ── Tick ─────────────────────────────────────────────────────────────────────
@@ -678,7 +737,14 @@ window.doTick = async function() {
     setTimeout(() => { for (const [,e] of edgeLines) { e.lineMat.color.setHex(0x002255); e.arrowMat.color.setHex(0x004488); } }, delay+400);
     addToLog(data);
     await refreshGraphState();
-  } catch(e) {}
+    // B1: clear any prior fetch-error styling on success
+    const title = document.getElementById('log-title');
+    if (title) { title.style.color=''; title.textContent='LOG'; }
+  } catch(err) {
+    // B1: show tick errors in the log panel
+    const title = document.getElementById('log-title');
+    if (title) { title.style.color='#ff4444'; title.textContent=`TICK ERROR: ${err.message}`; }
+  }
   document.getElementById('btn-tick').textContent = '⚡ TICK';
   ticking = false;
 };
@@ -708,7 +774,7 @@ window.toggleOrbit = function() {
 const logEntries = [];
 function addToLog(resp) {
   if (!resp?.results) return;
-  for (const r of resp.results.slice(0,3)) {
+  for (const r of resp.results) {
     if (r.skipped) continue;
     const tid = r.transition_id||'';
     logEntries.unshift({ epoch:resp.epoch, cell:r.cell_id.slice(0,8), tid:tid.slice(0,8)+'…' });
@@ -742,7 +808,7 @@ function animate() {
   frame++;
 
   // Poll state every 45 frames (~1.5s at 30fps)
-  if (frame % 45 === 0) refreshGraphState();
+  // B3: frame-rate decoupled; polling handled by setInterval below
 
   // Force sim
   stepSimulation(currentEdgeList);
@@ -778,6 +844,8 @@ window.addEventListener('resize', () => {
 });
 
 refreshGraphState();
+// B3: fixed-interval polling, decoupled from frame rate
+setInterval(refreshGraphState, 1500);
 animate();
 </script>
 </body>
