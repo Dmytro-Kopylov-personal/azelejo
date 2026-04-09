@@ -14,6 +14,7 @@ members = [
     "examples/small-swarm",
     "examples/epoch-grid",
     "examples/viz-3d",
+    "examples/standalone-cell",
     "tests/integration",
 ]
 resolver = "2"
