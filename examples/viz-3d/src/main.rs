@@ -4,11 +4,13 @@
 //! control-plane and visualizes them with a force-directed 3D layout.
 //!
 //! Select the startup topology with the `TOPOLOGY` env var (default: `grid`):
-//!   `grid[:RxC]`      — row-major DAG (default 5×5)
-//!   `ring[:N]`        — directed ring
-//!   `star[:N]`        — hub + N spokes
-//!   `chain[:N]`       — linear chain
-//!   `pipeline[:N]`    — Sensor → Worker(s) → Actuator linear chain
+//!   `grid[:RxC]`        — row-major DAG (default 5×5)
+//!   `ring[:N]`          — directed ring
+//!   `star[:N]`          — hub + N spokes
+//!   `chain[:N]`         — linear chain
+//!   `pipeline[:N]`      — Sensor → Worker(s) → Actuator linear chain
+//!   `watchdog[:N]`      — 1 supervisor + N workers (default 3)
+//!   `assembly-line[:N]` — sensor + N worker stages + actuator + supervisor (default 3)
 //!
 //! Run with:
 //!   cargo run -p viz-3d

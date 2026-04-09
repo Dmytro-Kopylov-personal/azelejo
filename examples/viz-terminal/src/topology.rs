@@ -1,14 +1,16 @@
-//! Topology builders for the viz-3d demo.
+//! Topology builders for the viz-terminal demo.
 //!
 //! Select a topology via the `TOPOLOGY` environment variable:
 //!
-//! | Value           | Description                              |
-//! |-----------------|------------------------------------------|
-//! | `grid` (default)| 5×5 row-major DAG; alternating types     |
-//! | `grid:RxC`      | R×C grid, e.g. `grid:3x4`               |
-//! | `ring:N`        | N nodes alternating two types            |
-//! | `star:N`        | Gateway hub + N Worker spokes            |
-//! | `chain:N`       | N nodes; first is Gateway, rest Worker   |
+//! | Value                | Description                                        |
+//! |----------------------|----------------------------------------------------|
+//! | `grid` (default)     | 5×5 row-major DAG; alternating types               |
+//! | `grid:RxC`           | R×C grid, e.g. `grid:3x4`                         |
+//! | `ring:N`             | N nodes alternating two types                      |
+//! | `star:N`             | Gateway hub + N Worker spokes                      |
+//! | `chain:N`            | N nodes; first is Gateway, rest Worker             |
+//! | `watchdog[:N]`       | 1 supervisor + N workers (default 3)               |
+//! | `assembly-line[:N]`  | sensor + N worker stages + actuator + supervisor   |
 //!
 //! Multiple cell types are supported via [`CellType`]. Each topology assigns
 //! types by structural position (hub vs. spoke, even vs. odd index, etc.).
@@ -76,8 +78,16 @@ async fn build(
             let n = parse_single(args, 6)?;
             build_chain(app, types, n).await
         }
+        "watchdog" => {
+            let n = parse_single(args, 3)?;
+            build_watchdog(app, types, n).await
+        }
+        "assembly-line" | "assembly_line" => {
+            let n = parse_single(args, 3)?;
+            build_assembly_line(app, types, n).await
+        }
         other => anyhow::bail!(
-            "unknown topology '{other}'. Valid: grid[:RxC], ring[:N], star[:N], chain[:N]"
+            "unknown topology '{other}'. Valid: grid[:RxC], ring[:N], star[:N], chain[:N], watchdog[:N], assembly-line[:N]"
         ),
     }
 }
@@ -169,6 +179,47 @@ async fn add_edge(
         .await
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("add_edge: {e}"))
+}
+
+/// Alias for `add_edge` — creates a MessageChannel edge.
+async fn add_message_edge(
+    app: &Arc<control_plane::state::AppState>,
+    from: azulejos_core::ids::CellId,
+    to: azulejos_core::ids::CellId,
+) -> anyhow::Result<()> {
+    add_edge(app, from, to).await
+}
+
+async fn add_supervisory_edge(
+    app: &Arc<control_plane::state::AppState>,
+    supervisor: azulejos_core::ids::CellId,
+    target: azulejos_core::ids::CellId,
+    can_restart: bool,
+) -> anyhow::Result<()> {
+    let kind = azulejos_core::graph::EdgeKind::Supervisory {
+        can_inspect: true,
+        can_restart,
+        can_terminate: false,
+    };
+    app.graph
+        .add_edge(supervisor, target, kind)
+        .await
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("add_supervisory_edge: {e}"))
+}
+
+async fn add_depends_on_edge(
+    app: &Arc<control_plane::state::AppState>,
+    from: azulejos_core::ids::CellId,
+    to: azulejos_core::ids::CellId,
+    lifecycle_coupled: bool,
+) -> anyhow::Result<()> {
+    let kind = azulejos_core::graph::EdgeKind::DependsOn { lifecycle_coupled };
+    app.graph
+        .add_edge(from, to, kind)
+        .await
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("add_depends_on_edge: {e}"))
 }
 
 /// Upload all unique WASM modules.
@@ -294,5 +345,82 @@ async fn build_chain(
         description: format!("chain of {n} nodes"),
         node_count: n,
         edge_count: n.saturating_sub(1),
+    })
+}
+
+/// Watchdog: 1 Supervisor + N Workers.
+/// Supervisor has Supervisory edges (can_restart) to all workers.
+/// Workers 1..N have DependsOn (lifecycle_coupled) edges to Worker-0.
+async fn build_watchdog(
+    app: Arc<control_plane::state::AppState>,
+    types: Vec<CellType>,
+    n: usize,
+) -> anyhow::Result<TopologyInfo> {
+    let n = n.max(2);
+    let ids = prepare_types(&app, &types).await?;
+
+    let (sup_mid, _) = pick(&types, &ids, 0);
+    let supervisor = create_cell(&app, &sup_mid, azulejos_core::graph::NodeRole::Supervisor).await?;
+
+    let mut workers = Vec::new();
+    for i in 0..n {
+        let (mid, _) = pick(&types, &ids, 1 + i);
+        workers.push(create_cell(&app, &mid, azulejos_core::graph::NodeRole::Worker).await?);
+    }
+
+    let mut edge_count = 0;
+    for w in &workers {
+        add_supervisory_edge(&app, supervisor.clone(), w.clone(), true).await?;
+        edge_count += 1;
+    }
+    for i in 1..n {
+        add_depends_on_edge(&app, workers[i].clone(), workers[0].clone(), true).await?;
+        edge_count += 1;
+    }
+
+    Ok(TopologyInfo {
+        description: format!("watchdog: 1 supervisor + {n} workers"),
+        node_count: n + 1,
+        edge_count,
+    })
+}
+
+/// Assembly-line: Sensor → Worker stages → Actuator, with a side Supervisor watching the middle stage.
+async fn build_assembly_line(
+    app: Arc<control_plane::state::AppState>,
+    types: Vec<CellType>,
+    stages: usize,
+) -> anyhow::Result<TopologyInfo> {
+    let stages = stages.max(1);
+    let ids = prepare_types(&app, &types).await?;
+
+    let sensor = create_cell(&app, &pick(&types, &ids, 0).0, azulejos_core::graph::NodeRole::Sensor).await?;
+
+    let mut chain = vec![sensor.clone()];
+    for i in 0..stages {
+        let mid = pick(&types, &ids, i + 1).0;
+        chain.push(create_cell(&app, &mid, azulejos_core::graph::NodeRole::Worker).await?);
+    }
+    let actuator_mid = pick(&types, &ids, stages + 1).0;
+    let actuator = create_cell(&app, &actuator_mid, azulejos_core::graph::NodeRole::Actuator).await?;
+    chain.push(actuator);
+
+    // Index of the middle worker in `chain` (chain[0] = Sensor, chain[1..=stages] = Workers)
+    let mid_idx = 1 + stages / 2;
+    let sup_mid = pick(&types, &ids, 0).0;
+    let supervisor = create_cell(&app, &sup_mid, azulejos_core::graph::NodeRole::Supervisor).await?;
+
+    let mut edge_count = 0;
+    for i in 0..chain.len() - 1 {
+        add_message_edge(&app, chain[i].clone(), chain[i + 1].clone()).await?;
+        edge_count += 1;
+    }
+    add_supervisory_edge(&app, supervisor, chain[mid_idx].clone(), true).await?;
+    edge_count += 1;
+
+    Ok(TopologyInfo {
+        description: format!("assembly-line: sensor + {stages} stages + actuator + supervisor"),
+        node_count: chain.len() + 1,
+        edge_count,
     })
 }
