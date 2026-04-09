@@ -6,7 +6,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use azulejos_core::ids::{CellId, ChannelId, MessageId, TraceId};
+use azulejos_core::ids::{CellId, ChannelId, MessageId};
 use azulejos_core::message::Message;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -52,10 +52,30 @@ impl From<&Message> for MessageSummary {
 /// `POST /messages`
 ///
 /// Validates the route against the graph then enqueues the message.
+/// Also enforces role constraints: Sensor cells cannot receive messages,
+/// Actuator cells cannot send messages.
 pub async fn publish_message(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PublishMessageRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    // Phase 4: Actuator cells must not be message senders.
+    let from_cell = state.cell_registry.get(&req.from).await.map_err(ApiError::from)?;
+    if matches!(from_cell.role, azulejos_core::graph::NodeRole::Actuator) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Actuator cells cannot send messages" })),
+        ));
+    }
+
+    // Phase 4: Sensor cells must not receive messages.
+    let to_cell = state.cell_registry.get(&req.to).await.map_err(ApiError::from)?;
+    if matches!(to_cell.role, azulejos_core::graph::NodeRole::Sensor) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Sensor cells cannot receive messages" })),
+        ));
+    }
+
     let permitted = state
         .graph
         .validate_message_route(&req.from, &req.to, &req.channel)
@@ -69,6 +89,19 @@ pub async fn publish_message(
         ));
     }
 
+    // Phase 5: enforce recipient mailbox capacity.
+    let current_len = state
+        .messaging
+        .mailbox_len(&req.to)
+        .await
+        .map_err(ApiError::from)?;
+    if current_len >= to_cell.policy.mailbox_capacity {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "recipient mailbox is full" })),
+        ));
+    }
+
     let payload = serde_json::to_vec(&req.payload)
         .map_err(|e| ApiError::bad_request(format!("payload serialization failed: {e}")))?;
 
@@ -79,7 +112,7 @@ pub async fn publish_message(
         to: req.to,
         payload,
         headers: BTreeMap::new(),
-        trace_id: TraceId::new(),
+        trace_id: azulejos_core::ids::TraceId::new(),
         parent_transition_id: None,
         timestamp: Utc::now(),
     };

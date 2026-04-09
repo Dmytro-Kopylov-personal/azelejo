@@ -15,6 +15,24 @@ use tracing::debug;
 
 // ── WASM I/O types ──────────────────────────────────────────────────────────
 
+/// A single incoming message as seen by the WASM cell.
+#[derive(Serialize)]
+struct WasmMessage {
+    from: String,
+    channel: String,
+    /// Base64-encoded payload bytes.
+    payload: String,
+}
+
+/// A single outgoing message emitted by the WASM cell.
+#[derive(Deserialize)]
+struct WasmMessageOut {
+    to: String,
+    channel: String,
+    /// Base64-encoded payload bytes.
+    payload: String,
+}
+
 /// JSON payload written into WASM linear memory before calling `run`.
 #[derive(Serialize)]
 struct WasmInput {
@@ -26,6 +44,10 @@ struct WasmInput {
     /// tick-triggered transitions from direct invocations.
     #[serde(skip_serializing_if = "Option::is_none")]
     tick_epoch: Option<u64>,
+    /// Messages drained from this cell's mailbox before execution.
+    /// Old cells that don't read this field can safely ignore it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    messages: Vec<WasmMessage>,
 }
 
 /// JSON payload read from WASM linear memory after `run` returns.
@@ -33,6 +55,10 @@ struct WasmInput {
 struct WasmOutput {
     ops: Vec<PatchOp>,
     logs: Vec<String>,
+    /// Messages the cell wants to emit to other cells.
+    /// Validated against graph+policy before delivery by the tick handler.
+    #[serde(default)]
+    messages: Vec<WasmMessageOut>,
 }
 
 // ── Execution outcome (returned from spawn_blocking) ────────────────────────
@@ -42,6 +68,8 @@ enum ExecOutcome {
     Success {
         ops: Vec<PatchOp>,
         logs: Vec<String>,
+        /// Raw emitted messages from WasmOutput (unvalidated — routing is the caller's job).
+        emitted: Vec<WasmMessageOut>,
     },
     /// WASM trapped or the host detected a limit was exceeded.
     Limited {
@@ -81,7 +109,6 @@ impl WasmtimeEngine {
 impl crate::WasmRuntime for WasmtimeEngine {
     async fn execute(&self, input: TransitionInput, wasm: &[u8]) -> Result<TransitionResult> {
         let start_total = Instant::now();
-        let transition_id = TransitionId::new();
         let cell_id = input.cell_id.clone();
         let fuel_limit = input.policy.fuel_limit;
         let time_limit = Duration::from_millis(input.policy.time_limit_ms);
@@ -99,10 +126,23 @@ impl crate::WasmRuntime for WasmtimeEngine {
             }
         });
         let tick_epoch = input.tick.as_ref().map(|t| t.epoch);
+
+        // Convert drained mailbox messages into WasmMessage records.
+        let wasm_messages: Vec<WasmMessage> = input
+            .messages
+            .iter()
+            .map(|m| WasmMessage {
+                from: m.from.0.to_string(),
+                channel: m.channel_id.0.clone(),
+                payload: base64::engine::general_purpose::STANDARD.encode(&m.payload),
+            })
+            .collect();
+
         let wasm_input = WasmInput {
             state: input.state.data.clone(),
             payload: payload_b64,
             tick_epoch,
+            messages: wasm_messages,
         };
         let input_json = serde_json::to_vec(&wasm_input)
             .map_err(|e| AzulejosError::Serialization(e))?;
@@ -159,8 +199,8 @@ impl crate::WasmRuntime for WasmtimeEngine {
             Ok(Ok(outcome)) => outcome,
         };
 
-        let (state_patch, logs, status) = match outcome {
-            ExecOutcome::Success { ops, logs } => {
+        let (state_patch, logs, status, raw_emitted) = match outcome {
+            ExecOutcome::Success { ops, logs, emitted } => {
                 let log_entries: Vec<LogEntry> = logs
                     .into_iter()
                     .map(|msg| LogEntry {
@@ -170,15 +210,40 @@ impl crate::WasmRuntime for WasmtimeEngine {
                         timestamp: Utc::now(),
                     })
                     .collect();
-                (StatePatch { ops }, log_entries, TransitionStatus::Ok)
+                (StatePatch { ops }, log_entries, TransitionStatus::Ok, emitted)
             }
             ExecOutcome::Limited { status } => {
-                (StatePatch::empty(), vec![], status)
+                (StatePatch::empty(), vec![], status, vec![])
             }
             ExecOutcome::HostError(msg) => {
                 return Err(AzulejosError::Wasm(msg));
             }
         };
+
+        // Convert raw WasmMessageOut into core Message values.
+        // We set `from = input.cell_id` and parse `to` / `channel` from the cell's output.
+        // Route validation against the graph is the tick handler's responsibility.
+        let transition_id = TransitionId::new();
+
+        let emitted_messages: Vec<azulejos_core::message::Message> = raw_emitted
+            .into_iter()
+            .filter_map(|m| {
+                // Parse destination cell UUID — skip malformed entries rather than failing.
+                let to_uuid = uuid::Uuid::parse_str(&m.to).ok()?;
+                let payload = base64::engine::general_purpose::STANDARD.decode(&m.payload).ok()?;
+                Some(azulejos_core::message::Message {
+                    id: azulejos_core::ids::MessageId::new(),
+                    channel_id: azulejos_core::ids::ChannelId(m.channel),
+                    from: cell_id.clone(),
+                    to: azulejos_core::ids::CellId(to_uuid),
+                    payload,
+                    headers: std::collections::BTreeMap::new(),
+                    trace_id: trace_id.clone(),
+                    parent_transition_id: Some(transition_id.clone()),
+                    timestamp: Utc::now(),
+                })
+            })
+            .collect();
 
         Ok(TransitionResult {
             transition_id,
@@ -186,7 +251,7 @@ impl crate::WasmRuntime for WasmtimeEngine {
             module_id: module_id.clone(),
             trace_id,
             state_patch,
-            emitted: vec![],
+            emitted: emitted_messages,
             status,
             logs,
             duration_ns,
@@ -302,6 +367,7 @@ fn run_in_wasm(
     ExecOutcome::Success {
         ops: wasm_output.ops,
         logs: wasm_output.logs,
+        emitted: wasm_output.messages,
     }
 }
 

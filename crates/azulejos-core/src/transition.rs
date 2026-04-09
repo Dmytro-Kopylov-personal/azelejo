@@ -18,7 +18,8 @@ pub struct TransitionInput {
     /// Execution constraints: fuel limit, time limit, memory limit.
     pub policy: Policy,
     /// Set when transition is triggered by an incoming message.
-    pub message: Option<Message>,
+    /// Holds all messages drained from the cell's mailbox before this transition.
+    pub messages: Vec<Message>,
     /// Set when transition is triggered by a direct invocation.
     pub invocation: Option<InvocationPayload>,
     /// Set when transition is triggered by a global tick (epoch advance).

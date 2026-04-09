@@ -190,7 +190,7 @@ pub async fn invoke_cell(
         state_revision_expected: expected_revision,
         state: current_state,
         policy: cell.policy.clone(),
-        message: None,
+        messages: vec![],
         invocation: Some(InvocationPayload { bytes: payload_bytes }),
         tick: None,
         context: ExecutionContext {

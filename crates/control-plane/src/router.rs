@@ -4,7 +4,7 @@ use axum::{
 };
 use std::sync::Arc;
 
-use crate::handlers::{audit, cells, graph, messages, modules, tick};
+use crate::handlers::{audit, cells, graph, messages, modules, supervisor, tick};
 use crate::state::AppState;
 
 /// Build the axum router with all API routes wired to real handlers.
@@ -20,6 +20,8 @@ pub fn build(state: Arc<AppState>) -> Router {
         )
         .route("/cells/:id", get(cells::get_cell))
         .route("/cells/:id/invoke", post(cells::invoke_cell))
+        // Supervisor actions
+        .route("/cells/:id/action", post(supervisor::supervisor_action))
         // Graph
         .route(
             "/graph/edges",

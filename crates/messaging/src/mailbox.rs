@@ -76,6 +76,21 @@ impl crate::MessagingLayer for InProcessMessaging {
         Ok(msg)
     }
 
+    async fn consume_all(&self, cell_id: &CellId) -> Result<Vec<Message>> {
+        let mut mailboxes = self
+            .mailboxes
+            .write()
+            .map_err(|e| AzulejosError::Internal(format!("mailbox lock poisoned: {e}")))?;
+
+        let msgs: Vec<Message> = mailboxes
+            .get_mut(cell_id)
+            .map(|q| q.drain(..).collect())
+            .unwrap_or_default();
+
+        debug!(cell_id = %cell_id, count = msgs.len(), "consume_all from mailbox");
+        Ok(msgs)
+    }
+
     async fn mailbox_snapshot(&self, cell_id: &CellId) -> Result<Vec<Message>> {
         let mailboxes = self
             .mailboxes
@@ -89,5 +104,13 @@ impl crate::MessagingLayer for InProcessMessaging {
 
         debug!(cell_id = %cell_id, count = snapshot.len(), "mailbox snapshot");
         Ok(snapshot)
+    }
+
+    async fn mailbox_len(&self, cell_id: &CellId) -> Result<usize> {
+        let mailboxes = self
+            .mailboxes
+            .read()
+            .map_err(|e| AzulejosError::Internal(format!("mailbox lock poisoned: {e}")))?;
+        Ok(mailboxes.get(cell_id).map(|q| q.len()).unwrap_or(0))
     }
 }

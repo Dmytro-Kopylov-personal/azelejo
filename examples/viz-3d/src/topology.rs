@@ -130,12 +130,13 @@ async fn upload_module(
 async fn create_cell(
     app: &Arc<control_plane::state::AppState>,
     module_id: &azulejos_core::ids::ModuleId,
-    policy: &azulejos_core::Policy,
     role: azulejos_core::graph::NodeRole,
 ) -> anyhow::Result<azulejos_core::ids::CellId> {
+    let policy = azulejos_core::Policy::default_for_role(&role)
+        .map_err(|e| anyhow::anyhow!("policy for role: {e}"))?;
     let req = azulejos_core::cell::CreateCellRequest {
         module_id: module_id.clone(),
-        policy: policy.clone(),
+        policy,
         role,
         initial_state: None,
     };
@@ -170,19 +171,17 @@ async fn add_edge(
         .map_err(|e| anyhow::anyhow!("add_edge: {e}"))
 }
 
-/// Upload all unique WASM modules and resolve the default worker Policy.
-/// Returns `(module_ids, policy)` in the same order as `types`.
+/// Upload all unique WASM modules.
+/// Returns module IDs in the same order as `types`.
 async fn prepare_types(
     app: &Arc<control_plane::state::AppState>,
     types: &[CellType],
-) -> anyhow::Result<(Vec<azulejos_core::ids::ModuleId>, azulejos_core::Policy)> {
-    let policy = azulejos_core::Policy::default_worker()
-        .map_err(|e| anyhow::anyhow!("default_worker policy: {e}"))?;
+) -> anyhow::Result<Vec<azulejos_core::ids::ModuleId>> {
     let mut ids = Vec::with_capacity(types.len());
     for t in types {
         ids.push(upload_module(app, t.wasm.clone()).await?);
     }
-    Ok((ids, policy))
+    Ok(ids)
 }
 
 /// Pick a cell type by index, wrapping around if there are fewer types than nodes.
@@ -202,13 +201,13 @@ async fn build_grid(
     rows: usize,
     cols: usize,
 ) -> anyhow::Result<TopologyInfo> {
-    let (ids, policy) = prepare_types(&app, &types).await?;
+    let ids = prepare_types(&app, &types).await?;
     let mut grid: Vec<Vec<azulejos_core::ids::CellId>> = Vec::new();
     for r in 0..rows {
         let mut row = Vec::new();
         for c in 0..cols {
             let (mid, role) = pick(&types, &ids, r + c);
-            row.push(create_cell(&app, &mid, &policy, role).await?);
+            row.push(create_cell(&app, &mid, role).await?);
         }
         grid.push(row);
     }
@@ -236,11 +235,11 @@ async fn build_ring(
     types: Vec<CellType>,
     n: usize,
 ) -> anyhow::Result<TopologyInfo> {
-    let (ids, policy) = prepare_types(&app, &types).await?;
+    let ids = prepare_types(&app, &types).await?;
     let mut cells = Vec::new();
     for i in 0..n {
         let (mid, role) = pick(&types, &ids, i);
-        cells.push(create_cell(&app, &mid, &policy, role).await?);
+        cells.push(create_cell(&app, &mid, role).await?);
     }
     for i in 0..n {
         add_edge(&app, cells[i].clone(), cells[(i + 1) % n].clone()).await?;
@@ -258,14 +257,14 @@ async fn build_star(
     types: Vec<CellType>,
     spokes: usize,
 ) -> anyhow::Result<TopologyInfo> {
-    let (ids, policy) = prepare_types(&app, &types).await?;
+    let ids = prepare_types(&app, &types).await?;
     let (hub_mid, hub_role) = pick(&types, &ids, 0);
-    let hub = create_cell(&app, &hub_mid, &policy, hub_role).await?;
+    let hub = create_cell(&app, &hub_mid, hub_role).await?;
     let mut edge_count = 0;
     for i in 0..spokes {
         // Spokes use type index 1 (wraps to 0 if only one type).
         let (mid, role) = pick(&types, &ids, 1 + i % types.len().max(1));
-        let spoke = create_cell(&app, &mid, &policy, role).await?;
+        let spoke = create_cell(&app, &mid, role).await?;
         add_edge(&app, hub.clone(), spoke).await?;
         edge_count += 1;
     }
@@ -282,11 +281,11 @@ async fn build_chain(
     types: Vec<CellType>,
     n: usize,
 ) -> anyhow::Result<TopologyInfo> {
-    let (ids, policy) = prepare_types(&app, &types).await?;
+    let ids = prepare_types(&app, &types).await?;
     let mut cells = Vec::new();
     for i in 0..n {
         let (mid, role) = pick(&types, &ids, i);
-        cells.push(create_cell(&app, &mid, &policy, role).await?);
+        cells.push(create_cell(&app, &mid, role).await?);
     }
     for i in 0..n.saturating_sub(1) {
         add_edge(&app, cells[i].clone(), cells[i + 1].clone()).await?;
