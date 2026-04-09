@@ -1,0 +1,298 @@
+//! Topology builders for the viz-3d demo.
+//!
+//! Select a topology via the `TOPOLOGY` environment variable:
+//!
+//! | Value           | Description                              |
+//! |-----------------|------------------------------------------|
+//! | `grid` (default)| 5×5 row-major DAG; alternating types     |
+//! | `grid:RxC`      | R×C grid, e.g. `grid:3x4`               |
+//! | `ring:N`        | N nodes alternating two types            |
+//! | `star:N`        | Gateway hub + N Worker spokes            |
+//! | `chain:N`       | N nodes; first is Gateway, rest Worker   |
+//!
+//! Multiple cell types are supported via [`CellType`]. Each topology assigns
+//! types by structural position (hub vs. spoke, even vs. odd index, etc.).
+//! If only one type is provided all nodes use it.
+
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::Json;
+use axum::response::IntoResponse as _;
+
+// ── Public API ────────────────────────────────────────────────────────────────
+
+/// Describes one flavour of cell module.
+#[derive(Clone)]
+pub struct CellType {
+    /// Human-readable name shown in startup banner.
+    pub name: &'static str,
+    /// Compiled WASM bytes.
+    pub wasm: Vec<u8>,
+    /// Node role assigned to cells of this type.
+    pub role: azulejos_core::graph::NodeRole,
+}
+
+/// Parse `TOPOLOGY` env var and build the selected topology.
+pub async fn build_from_env(
+    app: Arc<control_plane::state::AppState>,
+    types: Vec<CellType>,
+) -> anyhow::Result<TopologyInfo> {
+    let spec = std::env::var("TOPOLOGY").unwrap_or_else(|_| "grid".to_string());
+    build(&spec, app, types).await
+}
+
+pub struct TopologyInfo {
+    pub description: String,
+    pub node_count: usize,
+    pub edge_count: usize,
+}
+
+// ── Builder dispatch ──────────────────────────────────────────────────────────
+
+async fn build(
+    spec: &str,
+    app: Arc<control_plane::state::AppState>,
+    types: Vec<CellType>,
+) -> anyhow::Result<TopologyInfo> {
+    anyhow::ensure!(!types.is_empty(), "at least one CellType is required");
+    let (kind, args) = spec.split_once(':').unwrap_or((spec, ""));
+
+    match kind.to_ascii_lowercase().as_str() {
+        "grid" | "" => {
+            let (rows, cols) = parse_pair(args, 5, 5)?;
+            build_grid(app, types, rows, cols).await
+        }
+        "ring" => {
+            let n = parse_single(args, 8)?;
+            build_ring(app, types, n).await
+        }
+        "star" => {
+            let n = parse_single(args, 6)?;
+            build_star(app, types, n).await
+        }
+        "chain" => {
+            let n = parse_single(args, 6)?;
+            build_chain(app, types, n).await
+        }
+        other => anyhow::bail!(
+            "unknown topology '{other}'. Valid: grid[:RxC], ring[:N], star[:N], chain[:N]"
+        ),
+    }
+}
+
+// ── Arg parsing helpers ───────────────────────────────────────────────────────
+
+fn parse_single(s: &str, default: usize) -> anyhow::Result<usize> {
+    if s.is_empty() {
+        return Ok(default);
+    }
+    s.parse::<usize>()
+        .map_err(|_| anyhow::anyhow!("expected integer, got '{s}'"))
+}
+
+fn parse_pair(s: &str, dr: usize, dc: usize) -> anyhow::Result<(usize, usize)> {
+    if s.is_empty() {
+        return Ok((dr, dc));
+    }
+    let (a, b) = s
+        .split_once('x')
+        .ok_or_else(|| anyhow::anyhow!("expected RxC format, got '{s}'"))?;
+    Ok((
+        a.parse::<usize>()
+            .map_err(|_| anyhow::anyhow!("bad row count '{a}'"))?,
+        b.parse::<usize>()
+            .map_err(|_| anyhow::anyhow!("bad col count '{b}'"))?,
+    ))
+}
+
+// ── Shared helpers ────────────────────────────────────────────────────────────
+
+/// Upload a WASM module and return its ModuleId, deduplicating by content hash.
+async fn upload_module(
+    app: &Arc<control_plane::state::AppState>,
+    wasm: Vec<u8>,
+) -> anyhow::Result<azulejos_core::ids::ModuleId> {
+    let (_, Json(j)) = control_plane::handlers::modules::upload_module(
+        State(Arc::clone(app)),
+        Bytes::from(wasm),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("upload_module: {}", e.into_response().status()))?;
+    let id = j["module_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing module_id"))?
+        .to_string();
+    Ok(azulejos_core::ids::ModuleId(id))
+}
+
+async fn create_cell(
+    app: &Arc<control_plane::state::AppState>,
+    module_id: &azulejos_core::ids::ModuleId,
+    role: azulejos_core::graph::NodeRole,
+) -> anyhow::Result<azulejos_core::ids::CellId> {
+    let policy = azulejos_core::Policy::default_for_role(&role)
+        .map_err(|e| anyhow::anyhow!("policy for role: {e}"))?;
+    let req = azulejos_core::cell::CreateCellRequest {
+        module_id: module_id.clone(),
+        policy,
+        role,
+        initial_state: None,
+    };
+    let (_, Json(j)) = control_plane::handlers::cells::create_cell(
+        State(Arc::clone(app)),
+        axum::Json(req),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("create_cell: {}", e.into_response().status()))?;
+    let id = j["cell_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing cell_id"))?
+        .to_string();
+    let uuid = uuid::Uuid::parse_str(&id)
+        .map_err(|e| anyhow::anyhow!("invalid cell uuid: {e}"))?;
+    Ok(azulejos_core::ids::CellId(uuid))
+}
+
+async fn add_edge(
+    app: &Arc<control_plane::state::AppState>,
+    from: azulejos_core::ids::CellId,
+    to: azulejos_core::ids::CellId,
+) -> anyhow::Result<()> {
+    let kind = azulejos_core::graph::EdgeKind::MessageChannel {
+        channels: vec![azulejos_core::ids::ChannelId("tick".to_string())],
+        direction: azulejos_core::graph::EdgeDirection::Unidirectional,
+    };
+    app.graph
+        .add_edge(from, to, kind)
+        .await
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("add_edge: {e}"))
+}
+
+/// Upload all unique WASM modules.
+/// Returns module IDs in the same order as `types`.
+async fn prepare_types(
+    app: &Arc<control_plane::state::AppState>,
+    types: &[CellType],
+) -> anyhow::Result<Vec<azulejos_core::ids::ModuleId>> {
+    let mut ids = Vec::with_capacity(types.len());
+    for t in types {
+        ids.push(upload_module(app, t.wasm.clone()).await?);
+    }
+    Ok(ids)
+}
+
+/// Pick a cell type by index, wrapping around if there are fewer types than nodes.
+#[inline]
+fn pick(types: &[CellType], ids: &[azulejos_core::ids::ModuleId], idx: usize) -> (azulejos_core::ids::ModuleId, azulejos_core::graph::NodeRole) {
+    let i = idx % types.len();
+    (ids[i].clone(), types[i].role.clone())
+}
+
+// ── Topology implementations ──────────────────────────────────────────────────
+
+/// Grid (row-major DAG): right-edges and down-edges.
+/// Node at (r, c) uses type index (r + c) % num_types — a checker pattern.
+async fn build_grid(
+    app: Arc<control_plane::state::AppState>,
+    types: Vec<CellType>,
+    rows: usize,
+    cols: usize,
+) -> anyhow::Result<TopologyInfo> {
+    let ids = prepare_types(&app, &types).await?;
+    let mut grid: Vec<Vec<azulejos_core::ids::CellId>> = Vec::new();
+    for r in 0..rows {
+        let mut row = Vec::new();
+        for c in 0..cols {
+            let (mid, role) = pick(&types, &ids, r + c);
+            row.push(create_cell(&app, &mid, role).await?);
+        }
+        grid.push(row);
+    }
+    let mut edge_count = 0usize;
+    for r in 0..rows {
+        for c in 0..cols {
+            for (tr, tc) in [(r, c + 1), (r + 1, c)] {
+                if tr < rows && tc < cols {
+                    add_edge(&app, grid[r][c].clone(), grid[tr][tc].clone()).await?;
+                    edge_count += 1;
+                }
+            }
+        }
+    }
+    Ok(TopologyInfo {
+        description: format!("{rows}×{cols} grid DAG"),
+        node_count: rows * cols,
+        edge_count,
+    })
+}
+
+/// Ring: nodes alternate types by index.
+async fn build_ring(
+    app: Arc<control_plane::state::AppState>,
+    types: Vec<CellType>,
+    n: usize,
+) -> anyhow::Result<TopologyInfo> {
+    let ids = prepare_types(&app, &types).await?;
+    let mut cells = Vec::new();
+    for i in 0..n {
+        let (mid, role) = pick(&types, &ids, i);
+        cells.push(create_cell(&app, &mid, role).await?);
+    }
+    for i in 0..n {
+        add_edge(&app, cells[i].clone(), cells[(i + 1) % n].clone()).await?;
+    }
+    Ok(TopologyInfo {
+        description: format!("ring of {n} nodes"),
+        node_count: n,
+        edge_count: n,
+    })
+}
+
+/// Star: hub = types[0] (typically Gateway), spokes = types[1 % len].
+async fn build_star(
+    app: Arc<control_plane::state::AppState>,
+    types: Vec<CellType>,
+    spokes: usize,
+) -> anyhow::Result<TopologyInfo> {
+    let ids = prepare_types(&app, &types).await?;
+    let (hub_mid, hub_role) = pick(&types, &ids, 0);
+    let hub = create_cell(&app, &hub_mid, hub_role).await?;
+    let mut edge_count = 0;
+    for i in 0..spokes {
+        // Spokes use type index 1 (wraps to 0 if only one type).
+        let (mid, role) = pick(&types, &ids, 1 + i % types.len().max(1));
+        let spoke = create_cell(&app, &mid, role).await?;
+        add_edge(&app, hub.clone(), spoke).await?;
+        edge_count += 1;
+    }
+    Ok(TopologyInfo {
+        description: format!("star: 1 hub + {spokes} spokes"),
+        node_count: spokes + 1,
+        edge_count,
+    })
+}
+
+/// Chain: first node = types[0], rest alternate from types[1 % len].
+async fn build_chain(
+    app: Arc<control_plane::state::AppState>,
+    types: Vec<CellType>,
+    n: usize,
+) -> anyhow::Result<TopologyInfo> {
+    let ids = prepare_types(&app, &types).await?;
+    let mut cells = Vec::new();
+    for i in 0..n {
+        let (mid, role) = pick(&types, &ids, i);
+        cells.push(create_cell(&app, &mid, role).await?);
+    }
+    for i in 0..n.saturating_sub(1) {
+        add_edge(&app, cells[i].clone(), cells[i + 1].clone()).await?;
+    }
+    Ok(TopologyInfo {
+        description: format!("chain of {n} nodes"),
+        node_count: n,
+        edge_count: n.saturating_sub(1),
+    })
+}
