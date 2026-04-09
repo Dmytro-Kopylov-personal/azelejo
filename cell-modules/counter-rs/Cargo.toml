@@ -1,0 +1,22 @@
+[package]
+name = "counter-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Example Azulejos cell module — dynamic counter (Rust cdylib → WASM)"
+
+# ── Build as a WASM shared library ──────────────────────────────────────────
+# cdylib produces a `.wasm` file when compiled with --target wasm32-unknown-unknown.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# serde_json with no_std features — we need alloc but not the full std runtime
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+
+[profile.release]
+# Optimise for size — WASM modules are downloaded/validated every upload
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

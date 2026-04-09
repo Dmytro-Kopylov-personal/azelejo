@@ -1,0 +1,27 @@
+[package]
+name = "standalone-cell"
+version.workspace = true
+edition.workspace = true
+description = "Developer walkthrough: compile a cell, upload it, run ticks, inspect receipts"
+
+[[bin]]
+name = "standalone-cell"
+path = "src/main.rs"
+
+[dependencies]
+azulejos-core  = { workspace = true }
+control-plane  = { workspace = true }
+runtime        = { workspace = true }
+state-store    = { workspace = true }
+graph          = { workspace = true }
+messaging      = { workspace = true }
+audit          = { workspace = true }
+tokio          = { workspace = true }
+tracing        = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde_json     = { workspace = true }
+rusqlite       = { workspace = true }
+axum           = { workspace = true }
+wat            = "1"
+anyhow         = { workspace = true }
+uuid           = { workspace = true }
