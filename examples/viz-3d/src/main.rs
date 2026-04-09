@@ -4,14 +4,15 @@
 //! control-plane and visualizes them with a force-directed 3D layout.
 //!
 //! Select the startup topology with the `TOPOLOGY` env var (default: `grid`):
-//!   `grid[:RxC]`  — row-major DAG (default 5×5)
-//!   `ring[:N]`    — directed ring
-//!   `star[:N]`    — hub + N spokes
-//!   `chain[:N]`   — linear chain
+//!   `grid[:RxC]`      — row-major DAG (default 5×5)
+//!   `ring[:N]`        — directed ring
+//!   `star[:N]`        — hub + N spokes
+//!   `chain[:N]`       — linear chain
+//!   `pipeline[:N]`    — Sensor → Worker(s) → Actuator linear chain
 //!
 //! Run with:
 //!   cargo run -p viz-3d
-//!   TOPOLOGY=ring:8 cargo run -p viz-3d
+//!   TOPOLOGY=pipeline:5 cargo run -p viz-3d
 
 mod topology;
 
@@ -58,6 +59,40 @@ fn logger_wasm() -> Vec<u8> {
     wat::parse_str(&wat).expect("logger WAT must compile")
 }
 
+/// Sensor cell: increments sensor_tick counter and emits a sensor reading log.
+/// Used as the source node in the pipeline topology.
+fn sensor_wasm() -> Vec<u8> {
+    let output = r#"{"ops":[{"op":"increment","key":"sensor_tick","delta":1}],"logs":["sensor reading"]}"#;
+    let len = output.len();
+    let escaped = output.replace('\\', "\\\\").replace('"', "\\\"");
+    let wat = format!(
+        r#"(module
+  (memory (export "memory") 2)
+  (data (i32.const 0) "{escaped}")
+  (func (export "alloc") (param i32) (result i32) i32.const 65536)
+  (func (export "run")   (param i32) (param i32) (result i64) i64.const {len})
+)"#
+    );
+    wat::parse_str(&wat).expect("sensor WAT must compile")
+}
+
+/// Actuator cell: emits an actuator log but does not modify state.
+/// Used as the sink node in the pipeline topology.
+fn actuator_wasm() -> Vec<u8> {
+    let output = r#"{"ops":[],"logs":["actuator executed"]}"#;
+    let len = output.len();
+    let escaped = output.replace('\\', "\\\\").replace('"', "\\\"");
+    let wat = format!(
+        r#"(module
+  (memory (export "memory") 2)
+  (data (i32.const 0) "{escaped}")
+  (func (export "alloc") (param i32) (result i32) i32.const 65536)
+  (func (export "run")   (param i32) (param i32) (result i64) i64.const {len})
+)"#
+    );
+    wat::parse_str(&wat).expect("actuator WAT must compile")
+}
+
 // ── Shared viz state ──────────────────────────────────────────────────────────
 
 struct VizState {
@@ -79,12 +114,15 @@ struct NodeInfo {
     label: String,
     role: String,
     state: std::collections::BTreeMap<String, serde_json::Value>,
+    status: String,
+    mailbox_len: usize,
 }
 
 #[derive(Serialize)]
 struct EdgeInfo {
     from_id: String,
     to_id: String,
+    edge_kind: String,
 }
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
@@ -102,15 +140,24 @@ async fn graph_state(State(viz): State<Arc<VizState>>) -> Json<GraphStateRespons
         Err(_) => return Json(GraphStateResponse { epoch, nodes: vec![], edges: vec![] }),
     };
 
-    // Load all cell states concurrently
+    // Load all cell states and mailbox lengths concurrently
     let state_futs: Vec<_> = cells
         .iter()
         .map(|cell| viz.app.state_store.load(&cell.id))
         .collect();
+    let mailbox_futs: Vec<_> = cells
+        .iter()
+        .map(|cell| viz.app.messaging.mailbox_len(&cell.id))
+        .collect();
     let state_results = futures::future::join_all(state_futs).await;
+    let mailbox_results = futures::future::join_all(mailbox_futs).await;
 
     let mut nodes = Vec::new();
-    for (cell, state_result) in cells.iter().zip(state_results) {
+    for ((cell, state_result), mailbox_result) in cells
+        .iter()
+        .zip(state_results)
+        .zip(mailbox_results)
+    {
         let state_map: std::collections::BTreeMap<String, serde_json::Value> =
             match state_result {
                 Ok(s) => s
@@ -120,19 +167,29 @@ async fn graph_state(State(viz): State<Arc<VizState>>) -> Json<GraphStateRespons
                     .collect(),
                 Err(_) => Default::default(),
             };
+        let mailbox_len = mailbox_result.unwrap_or(0);
         // Short UUID prefix as label (topology-agnostic)
         let label = cell.id.0.to_string()[..8].to_string();
         let role = format!("{:?}", cell.role);
-        nodes.push(NodeInfo { id: cell.id.0.to_string(), label, role, state: state_map });
+        let status = format!("{:?}", cell.status);
+        nodes.push(NodeInfo { id: cell.id.0.to_string(), label, role, state: state_map, status, mailbox_len });
     }
 
     // List all graph edges
     let edges = match viz.app.graph.list_edges().await {
         Ok(graph_edges) => graph_edges
             .into_iter()
-            .map(|e| EdgeInfo {
-                from_id: e.from.0.to_string(),
-                to_id:   e.to.0.to_string(),
+            .map(|e| {
+                let edge_kind = match &e.kind {
+                    azulejos_core::graph::EdgeKind::MessageChannel { .. } => "MessageChannel",
+                    azulejos_core::graph::EdgeKind::DependsOn { .. }      => "DependsOn",
+                    azulejos_core::graph::EdgeKind::Supervisory { .. }    => "Supervisory",
+                };
+                EdgeInfo {
+                    from_id:   e.from.0.to_string(),
+                    to_id:     e.to.0.to_string(),
+                    edge_kind: edge_kind.to_string(),
+                }
             })
             .collect(),
         Err(_) => vec![],
@@ -370,13 +427,26 @@ static UI_HTML: &str = r##"<!DOCTYPE html>
   <div id="log-entries"></div>
 </div>
 
+<div id="inspector" style="display:none; position:fixed; right:0; top:90px; bottom:70px; width:270px; z-index:11; background:rgba(0,0,0,.9); border-left:1px solid rgba(0,255,255,.3); padding:12px; font-size:10px; overflow-y:auto;">
+  <div id="insp-title" style="color:#0ff; letter-spacing:3px; margin-bottom:10px; font-size:11px;">◈ INSPECTOR</div>
+  <div id="insp-body"></div>
+  <button onclick="document.getElementById('inspector').style.display='none'; document.getElementById('log-panel').style.display='';"
+    style="margin-top:12px; background:transparent; border:1px solid #555; color:#555; padding:3px 8px; cursor:pointer; font-family:inherit; font-size:10px;">✕ CLOSE</button>
+</div>
+
 <div id="color-legend">
-  <div style="font-size:9px;color:#333;margin-bottom:6px;letter-spacing:2px">COUNT</div>
-  <div class="legend-item"><div class="legend-dot" style="background:#1a44ff;box-shadow:0 0 5px #1a44ff"></div>0</div>
-  <div class="legend-item"><div class="legend-dot" style="background:#00ccff;box-shadow:0 0 5px #0cf"></div>1–3</div>
-  <div class="legend-item"><div class="legend-dot" style="background:#00ff88;box-shadow:0 0 5px #0f8"></div>4–7</div>
-  <div class="legend-item"><div class="legend-dot" style="background:#ffee00;box-shadow:0 0 5px #fe0"></div>8–15</div>
-  <div class="legend-item"><div class="legend-dot" style="background:#ff4400;box-shadow:0 0 5px #f40"></div>16+</div>
+  <div style="font-size:9px;color:#333;margin-bottom:6px;letter-spacing:2px">ROLE</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#1a44ff;box-shadow:0 0 5px #1a44ff"></div>Worker</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#ff8800;box-shadow:0 0 5px #f80"></div>Gateway</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#cc00ff;box-shadow:0 0 5px #c0f"></div>Supervisor</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#00ff88;box-shadow:0 0 5px #0f8"></div>Sensor</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#ff4488;box-shadow:0 0 5px #f48"></div>Actuator</div>
+  <div style="font-size:9px;color:#333;margin:10px 0 6px;letter-spacing:2px">STATUS</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#1a44ff;box-shadow:0 0 5px #1a44ff"></div>Idle</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#00ff66;box-shadow:0 0 5px #0f6"></div>Running</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#ff8800;box-shadow:0 0 5px #f80"></div>Suspended</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#ff2200;box-shadow:0 0 5px #f20"></div>Failed</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#444"></div>Terminated</div>
 </div>
 
 <div id="layout-badge">FORCE-DIRECTED LAYOUT • POLLS /graph-state</div>
@@ -442,18 +512,21 @@ const dustPts = new THREE.Points(dustGeo, new THREE.PointsMaterial({ color:0x004
 scene.add(dustPts);
 
 // ── Colour ───────────────────────────────────────────────────────────────────
-function countToColor(n) {
-  if (n===0) return new THREE.Color(0x1a44ff);
-  if (n<=3)  return new THREE.Color(0x00ccff);
-  if (n<=7)  return new THREE.Color(0x00ff88);
-  if (n<=15) return new THREE.Color(0xffee00);
-  return new THREE.Color(0xff4400);
+function statusToEmissive(status) {
+  switch(status) {
+    case 'Idle':       return new THREE.Color(0x1a44ff);
+    case 'Running':    return new THREE.Color(0x00ff66);
+    case 'Suspended':  return new THREE.Color(0xff8800);
+    case 'Failed':     return new THREE.Color(0xff2200);
+    case 'Terminated': return new THREE.Color(0x444444);
+    default:           return new THREE.Color(0x1a44ff);
+  }
 }
 function countToIntensity(n) { return 0.4 + Math.min(n*0.12, 2); }
 
 // ── Graph state ───────────────────────────────────────────────────────────────
-// nodes: Map<id, {mesh, wire, label, pos:{x,y,z}, vel:{x,y,z}, count, tickAnim}>
-// edgeLines: Map<`${from}→${to}`, {line, arrow, flashAnim}>
+// nodes: Map<id, {mesh, wire, ring, label, pos, vel, count, tickAnim, status, mailbox_len, stateData}>
+// edgeLines: Map<`${from}→${to}`, {line, arrow, flashAnim, baseLineColor, baseArrowColor, hlLineColor, hlArrowColor}>
 const nodes = new Map();
 const edgeLines = new Map();
 
