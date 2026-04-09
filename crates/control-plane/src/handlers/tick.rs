@@ -1,6 +1,9 @@
 use axum::{extract::State, Json};
 use azulejos_core::cell::CellStatus;
+use azulejos_core::graph::{EdgeKind, NodeRole};
 use azulejos_core::ids::{ContentDigest, TraceId};
+use azulejos_core::message::{DropReason, MessageDeliveryStatus, MessageOutcome};
+use azulejos_core::policy::StatePermissions;
 use azulejos_core::receipt::Receipt;
 use azulejos_core::transition::{ExecutionContext, TickPayload, TransitionInput, TransitionStatus};
 use chrono::Utc;
@@ -127,12 +130,22 @@ pub async fn advance_tick(
 
         let state_before_data = current_state.data.clone();
 
+        // Drain all pending messages from this cell's mailbox before execution.
+        let inbox = match state.messaging.consume_all(&cell_id).await {
+            Ok(msgs) => msgs,
+            Err(e) => {
+                let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+                tracing::warn!(cell_id = %cell_id, error = %e, "failed to drain mailbox before tick");
+                vec![]
+            }
+        };
+
         let transition_input = TransitionInput {
             cell_id: cell_id.clone(),
             state_revision_expected: expected_revision,
             state: current_state,
             policy: cell.policy.clone(),
-            message: None,
+            messages: inbox,
             invocation: None,
             tick: Some(tick_payload.clone()),
             context: ExecutionContext {
@@ -158,6 +171,26 @@ pub async fn advance_tick(
                 continue;
             }
         };
+
+        if result.status == TransitionStatus::Ok {
+            // Phase 5: enforce state_permissions before committing.
+            if !result.state_patch.ops.is_empty()
+                && matches!(
+                    cell.policy.state_permissions,
+                    StatePermissions::None | StatePermissions::Read
+                )
+            {
+                tracing::warn!(
+                    cell_id = %cell_id,
+                    role = ?cell.role,
+                    "cell attempted state write but policy forbids it — ops dropped"
+                );
+                result.state_patch = azulejos_core::state::StatePatch::empty();
+                result.status = TransitionStatus::Failed {
+                    reason: "state write forbidden by policy".into(),
+                };
+            }
+        }
 
         if result.status == TransitionStatus::Ok {
             if let Err(e) = state
@@ -191,6 +224,135 @@ pub async fn advance_tick(
 
         let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
 
+        // Phase 3: route messages emitted by this cell.
+        // For each emitted message, validate against the graph and enforce role constraints,
+        // then publish or record as Dropped.
+        let mut message_outcomes: Vec<MessageOutcome> = Vec::new();
+        for msg in result.emitted.iter() {
+            // Phase 4: Actuator cells must not emit messages.
+            if cell.role == NodeRole::Actuator {
+                tracing::warn!(
+                    cell_id = %cell_id,
+                    "Actuator cell attempted to emit message — dropped"
+                );
+                message_outcomes.push(MessageOutcome {
+                    message_id: msg.id.clone(),
+                    to: msg.to.clone(),
+                    channel_id: msg.channel_id.clone(),
+                    status: MessageDeliveryStatus::Dropped(DropReason::PolicyDenied),
+                });
+                continue;
+            }
+
+            // Phase 4: Sensor cells must not receive messages.
+            let to_role = state
+                .cell_registry
+                .get(&msg.to)
+                .await
+                .map(|c| c.role)
+                .unwrap_or(NodeRole::Worker);
+            if to_role == NodeRole::Sensor {
+                tracing::warn!(
+                    from = %cell_id,
+                    to = %msg.to,
+                    "attempted to send message to Sensor cell — dropped"
+                );
+                message_outcomes.push(MessageOutcome {
+                    message_id: msg.id.clone(),
+                    to: msg.to.clone(),
+                    channel_id: msg.channel_id.clone(),
+                    status: MessageDeliveryStatus::Dropped(DropReason::RouteRejected),
+                });
+                continue;
+            }
+
+            // Validate graph route.
+            let permitted = state
+                .graph
+                .validate_message_route(&cell_id, &msg.to, &msg.channel_id)
+                .await
+                .unwrap_or(false);
+            if !permitted {
+                tracing::debug!(
+                    from = %cell_id,
+                    to = %msg.to,
+                    channel = %msg.channel_id.0,
+                    "emitted message has no graph route — dropped"
+                );
+                message_outcomes.push(MessageOutcome {
+                    message_id: msg.id.clone(),
+                    to: msg.to.clone(),
+                    channel_id: msg.channel_id.clone(),
+                    status: MessageDeliveryStatus::Dropped(DropReason::RouteRejected),
+                });
+                continue;
+            }
+
+            // Phase 5: check recipient mailbox capacity before enqueuing.
+            let to_cell_res = state.cell_registry.get(&msg.to).await;
+            if let Ok(to_cell) = to_cell_res {
+                let current_len = state
+                    .messaging
+                    .mailbox_len(&msg.to)
+                    .await
+                    .unwrap_or(0);
+                if current_len >= to_cell.policy.mailbox_capacity {
+                    tracing::warn!(
+                        to = %msg.to,
+                        capacity = to_cell.policy.mailbox_capacity,
+                        "recipient mailbox full — message dropped"
+                    );
+                    message_outcomes.push(MessageOutcome {
+                        message_id: msg.id.clone(),
+                        to: msg.to.clone(),
+                        channel_id: msg.channel_id.clone(),
+                        status: MessageDeliveryStatus::Dropped(DropReason::MailboxFull),
+                    });
+                    continue;
+                }
+            }
+
+            match state.messaging.publish(msg.clone()).await {
+                Ok(outcome) => message_outcomes.push(outcome),
+                Err(e) => {
+                    tracing::error!(
+                        from = %cell_id,
+                        to = %msg.to,
+                        error = %e,
+                        "failed to publish emitted message"
+                    );
+                    message_outcomes.push(MessageOutcome {
+                        message_id: msg.id.clone(),
+                        to: msg.to.clone(),
+                        channel_id: msg.channel_id.clone(),
+                        status: MessageDeliveryStatus::Dropped(DropReason::RouteRejected),
+                    });
+                }
+            }
+        }
+
+        // Phase 6 (DependsOn): if the cell is now Terminated or Failed, suspend
+        // all cells with lifecycle-coupled DependsOn edges that list this cell as dependency.
+        if matches!(result.status, TransitionStatus::Failed { .. }) {
+            if let Ok(neighbors) = state.graph.get_neighbors(&cell_id).await {
+                for edge in neighbors {
+                    if edge.from == cell_id {
+                        if let EdgeKind::DependsOn { lifecycle_coupled: true } = edge.kind {
+                            let _ = state
+                                .cell_registry
+                                .update_status(&edge.to, CellStatus::Suspended)
+                                .await;
+                            tracing::info!(
+                                dependency = %cell_id,
+                                dependent = %edge.to,
+                                "DependsOn lifecycle_coupled: suspended dependent cell"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         let output_digest = ContentDigest::of_json(&result.emitted)
             .map_err(|e| ApiError::internal(format!("output digest error: {e}")))?;
 
@@ -207,7 +369,7 @@ pub async fn advance_tick(
             state_before_digest: result.state_before_digest.clone(),
             state_after_digest: result.state_after_digest.clone(),
             status: result.status.clone(),
-            message_outcomes: vec![],
+            message_outcomes,
             timestamp: Utc::now(),
         };
 

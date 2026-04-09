@@ -7,10 +7,6 @@ use azulejos_core::message::{Message, MessageOutcome};
 /// **Caller's responsibility:** graph-edge validation, channel policy enforcement, and
 /// rate limiting must be performed by the caller (e.g. the HTTP handler) before calling
 /// `publish`. This trait only enqueues and dequeues.
-///
-/// **Future work (not yet implemented):**
-/// - Bounded mailboxes with per-cell capacity from `Policy.mailbox_capacity`
-/// - `BestEffort` drop and audit log entry on full mailbox
 #[async_trait::async_trait]
 pub trait MessagingLayer: Send + Sync {
     /// Route and enqueue a message. Returns the delivery outcome.
@@ -19,8 +15,15 @@ pub trait MessagingLayer: Send + Sync {
     /// Dequeue the next message for a cell (used by Cell Executor).
     async fn consume(&self, cell_id: &CellId) -> Result<Option<Message>>;
 
+    /// Drain **all** pending messages for a cell in FIFO order.
+    /// Used by the tick engine to deliver the full inbox to WASM before execution.
+    async fn consume_all(&self, cell_id: &CellId) -> Result<Vec<Message>>;
+
     /// Return a snapshot of the cell's mailbox without consuming messages.
     async fn mailbox_snapshot(&self, cell_id: &CellId) -> Result<Vec<Message>>;
+
+    /// Return the current number of messages in a cell's mailbox.
+    async fn mailbox_len(&self, cell_id: &CellId) -> Result<usize>;
 }
 
 pub mod mailbox;

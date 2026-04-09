@@ -158,7 +158,7 @@ async fn main() -> Result<()> {
         axum::Json(CreateCellRequest {
             module_id: module_id.clone(),
             role: NodeRole::Worker,
-            policy: Policy::default_worker().context("default_worker policy")?,
+            policy: Policy::default_for_role(&NodeRole::Worker).context("default policy for Worker")?,
             initial_state: Some({
                 let mut m = std::collections::BTreeMap::new();
                 m.insert(

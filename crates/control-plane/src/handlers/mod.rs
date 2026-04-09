@@ -10,6 +10,7 @@ pub mod cells;
 pub mod graph;
 pub mod messages;
 pub mod modules;
+pub mod supervisor;
 pub mod tick;
 
 /// Unified API error type that converts to an axum response.

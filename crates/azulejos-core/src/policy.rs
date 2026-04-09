@@ -89,6 +89,70 @@ impl Policy {
             allowed_effects: vec![],
         })
     }
+
+    /// Defaults for a Gateway cell: high mailbox capacity for front-door ingestion.
+    pub fn default_gateway() -> Result<Self, serde_json::Error> {
+        Self::new(PolicySpec {
+            memory_limit_bytes: 64 * 1024 * 1024,
+            time_limit_ms: 5_000,
+            fuel_limit: 1_000_000_000,
+            mailbox_capacity: 1024,
+            allowed_channels: vec![],
+            state_permissions: StatePermissions::ReadWrite,
+            allowed_effects: vec![EffectKind::Log],
+        })
+    }
+
+    /// Defaults for a Sensor cell: no inbox (mailbox_capacity = 0), emits only.
+    pub fn default_sensor() -> Result<Self, serde_json::Error> {
+        Self::new(PolicySpec {
+            memory_limit_bytes: 32 * 1024 * 1024,
+            time_limit_ms: 2_000,
+            fuel_limit: 500_000_000,
+            mailbox_capacity: 0,
+            allowed_channels: vec![],
+            state_permissions: StatePermissions::ReadWrite,
+            allowed_effects: vec![EffectKind::Metric],
+        })
+    }
+
+    /// Defaults for an Actuator cell: receive-heavy, no outbound messaging.
+    pub fn default_actuator() -> Result<Self, serde_json::Error> {
+        Self::new(PolicySpec {
+            memory_limit_bytes: 64 * 1024 * 1024,
+            time_limit_ms: 5_000,
+            fuel_limit: 1_000_000_000,
+            mailbox_capacity: 512,
+            allowed_channels: vec![],
+            state_permissions: StatePermissions::ReadWrite,
+            allowed_effects: vec![EffectKind::ExternalHttp, EffectKind::Log],
+        })
+    }
+
+    /// Defaults for a Supervisor cell: read-only state, lighter compute budget.
+    pub fn default_supervisor() -> Result<Self, serde_json::Error> {
+        Self::new(PolicySpec {
+            memory_limit_bytes: 32 * 1024 * 1024,
+            time_limit_ms: 2_000,
+            fuel_limit: 500_000_000,
+            mailbox_capacity: 64,
+            allowed_channels: vec![],
+            state_permissions: StatePermissions::Read,
+            allowed_effects: vec![EffectKind::Log],
+        })
+    }
+
+    /// Return the canonical default policy for the given `NodeRole`.
+    pub fn default_for_role(role: &crate::graph::NodeRole) -> Result<Self, serde_json::Error> {
+        use crate::graph::NodeRole;
+        match role {
+            NodeRole::Worker => Self::default_worker(),
+            NodeRole::Gateway => Self::default_gateway(),
+            NodeRole::Sensor => Self::default_sensor(),
+            NodeRole::Actuator => Self::default_actuator(),
+            NodeRole::Supervisor => Self::default_supervisor(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
