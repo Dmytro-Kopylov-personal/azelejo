@@ -26,6 +26,43 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
 
+// ── Tick history ──────────────────────────────────────────────────────────────
+
+#[derive(Clone, Serialize)]
+struct CellExecEntry {
+    order: usize,
+    cell_id: String,
+    cell_short: String,
+    status: String,
+}
+
+#[derive(Clone, Serialize)]
+struct TickHistoryEntry {
+    epoch: u64,
+    cells: Vec<CellExecEntry>,
+}
+
+struct TickHistory {
+    entries: std::sync::Mutex<Vec<TickHistoryEntry>>,
+    max_entries: usize,
+}
+
+impl TickHistory {
+    fn new(max: usize) -> Self {
+        Self { entries: std::sync::Mutex::new(Vec::new()), max_entries: max }
+    }
+    fn push(&self, entry: TickHistoryEntry) {
+        let mut v = self.entries.lock().unwrap();
+        v.push(entry);
+        if v.len() > self.max_entries {
+            v.remove(0);
+        }
+    }
+    fn get_all(&self) -> Vec<TickHistoryEntry> {
+        self.entries.lock().unwrap().clone()
+    }
+}
+
 // ── WAT cell modules ──────────────────────────────────────────────────────────
 
 /// Counter cell: increments state["count"] on every tick.
@@ -99,6 +136,7 @@ fn actuator_wasm() -> Vec<u8> {
 
 struct VizState {
     app: Arc<control_plane::state::AppState>,
+    tick_history: Arc<TickHistory>,
 }
 
 // ── Graph-state response (topology-agnostic) ──────────────────────────────────
@@ -222,9 +260,35 @@ async fn tick_step(State(viz): State<Arc<VizState>>) -> Response {
     )
     .await
     {
-        Ok(json_resp) => json_resp.into_response(),
+        Ok(json_resp) => {
+            {
+                let tick_resp = &json_resp.0;
+                let entry = TickHistoryEntry {
+                    epoch: tick_resp.epoch,
+                    cells: tick_resp.results.iter().enumerate()
+                        .filter(|(_, r)| !r.skipped)
+                        .map(|(i, r)| CellExecEntry {
+                            order: i + 1,
+                            cell_id: r.cell_id.clone(),
+                            cell_short: r.cell_id.chars().take(8).collect(),
+                            status: r.status.clone(),
+                        })
+                        .collect(),
+                };
+                viz.tick_history.push(entry);
+            }
+            json_resp.into_response()
+        }
         Err(e) => e.into_response(),
     }
+}
+
+async fn timeline(State(viz): State<Arc<VizState>>) -> Json<Vec<TickHistoryEntry>> {
+    Json(viz.tick_history.get_all())
+}
+
+async fn last_tick_order(State(viz): State<Arc<VizState>>) -> Json<Option<TickHistoryEntry>> {
+    Json(viz.tick_history.get_all().into_iter().last())
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -291,12 +355,15 @@ async fn main() -> anyhow::Result<()> {
     let info = topology::build_from_env(Arc::clone(&app_state), cell_types).await?;
     println!("  ✅  {} ({} nodes, {} edges)", info.description, info.node_count, info.edge_count);
 
-    let viz = Arc::new(VizState { app: Arc::clone(&app_state) });
+    let tick_history = Arc::new(TickHistory::new(100));
+    let viz = Arc::new(VizState { app: Arc::clone(&app_state), tick_history });
 
     let router = Router::new()
         .route("/", get(serve_ui))
         .route("/graph-state", get(graph_state))
         .route("/tick", post(tick_step))
+        .route("/timeline", get(timeline))
+        .route("/last-tick-order", get(last_tick_order))
         .with_state(viz);
 
     let port: u16 = std::env::var("PORT")
@@ -379,6 +446,25 @@ static UI_HTML: &str = r##"<!DOCTYPE html>
   #epoch-label { font-size:10px; color:#888; letter-spacing:3px; }
   #node-count { font-size:11px; color:#444; letter-spacing:2px; margin-left:12px; }
 
+  #timeline-strip {
+    position:fixed; bottom:62px; left:0; right:0; z-index:10;
+    height:44px; overflow-x:auto; overflow-y:hidden;
+    display:flex; align-items:center; gap:6px; padding:0 14px;
+    background:linear-gradient(0deg,rgba(0,0,0,.7) 0%,transparent 100%);
+    pointer-events:all; white-space:nowrap;
+    scrollbar-width:thin; scrollbar-color:rgba(0,255,255,.2) transparent;
+  }
+  .epoch-chip {
+    display:inline-flex; align-items:center;
+    border:1px solid rgba(0,255,255,.2); padding:2px 7px;
+    font-size:9px; letter-spacing:1px; cursor:pointer;
+    transition:all .2s; color:#0aa; background:rgba(0,255,255,.04);
+    flex-shrink:0;
+  }
+  .epoch-chip:hover { border-color:#0ff; color:#0ff; background:rgba(0,255,255,.12); }
+  .epoch-chip.pulse { border-color:#ff0; color:#ff0; background:rgba(255,255,0,.12);
+    box-shadow:0 0 8px rgba(255,255,0,.35); }
+
   #log-panel {
     position:fixed; right:0; top:90px; bottom:70px; width:270px; z-index:10;
     background:rgba(0,0,0,.75); border-left:1px solid rgba(0,255,255,.2);
@@ -418,6 +504,8 @@ static UI_HTML: &str = r##"<!DOCTYPE html>
  ╚═╝  ╚═╝╚══════╝ ╚═════╝ ╚══════╝╚══════╝ ╚════╝  ╚═════╝ ╚══════╝
          ·  FORCE-DIRECTED  ·  TOPOLOGY-AGNOSTIC  ·  LIVE  ·</pre>
 </div>
+
+<div id="timeline-strip"></div>
 
 <div id="hud">
   <div id="controls">
@@ -542,6 +630,8 @@ function countToIntensity(n) { return 0.4 + Math.min(n*0.12, 2); }
 // edgeLines: Map<`${from}→${to}`, {line, arrow, flashAnim, baseLineColor, baseArrowColor, hlLineColor, hlArrowColor}>
 const nodes = new Map();
 const edgeLines = new Map();
+// Map<cell_id, execution order number> — populated after each tick
+const lastTickOrder = new Map();
 
 const nodeGeo  = new THREE.IcosahedronGeometry(0.38, 2);
 const cageGeo  = new THREE.EdgesGeometry(new THREE.IcosahedronGeometry(0.41, 2));
@@ -825,6 +915,8 @@ window.doTick = async function() {
     }, delay + 400);
     addToLog(data);
     await refreshGraphState();
+    await refreshLastTickOrder();
+    refreshTimeline();
     // B1: clear any prior fetch-error styling on success
     const title = document.getElementById('log-title');
     if (title) { title.style.color=''; title.textContent='◈ AUDIT STREAM'; }
@@ -881,7 +973,9 @@ function updateLabels() {
     const y = (tempV.y*-.5+.5)*innerHeight;
     n.label_el.style.left = (x-18)+'px';
     n.label_el.style.top  = (y+22)+'px';
-    n.label_el.textContent = `${n.label}\n${n.role}\n${n.status||'Idle'}`;
+    const ord = lastTickOrder.get(n.id);
+    const ordBadge = ord != null ? '\nord:' + ord : '';
+    n.label_el.textContent = `${n.label}\n${n.role}\n${n.status||'Idle'}${ordBadge}`;
     const c = statusToEmissive(n.status || 'Idle');
     n.label_el.style.color = `rgb(${(c.r*255)|0},${(c.g*255)|0},${(c.b*255)|0})`;
   }
@@ -960,15 +1054,80 @@ function showInspector(nd) {
   const stateRows = Object.entries(nd.stateData || {}).map(([k,v]) =>
     `<div style="display:flex;justify-content:space-between;border-bottom:1px solid rgba(255,255,255,.05);padding:2px 0"><span style="color:#888">${k}</span><span style="color:#0f8">${JSON.stringify(v)}</span></div>`
   ).join('') || '<div style="color:#444">— empty state —</div>';
+  const ordNum = lastTickOrder.get(nd.id);
+  const ordInfo = ordNum != null
+    ? `<div style="margin-bottom:2px"><span style="color:#555">EXEC ORDER</span> <span style="color:#ff0">${ordNum}</span></div>`
+    : '';
   document.getElementById('insp-body').innerHTML = `
     <div style="color:#0ff;font-size:9px;margin-bottom:8px;word-break:break-all">${nd.id}</div>
     <div style="margin-bottom:2px"><span style="color:#555">ROLE</span> <span style="color:#fff">${nd.role}</span></div>
     <div style="margin-bottom:2px"><span style="color:#555">STATUS</span> <span style="color:#ff0">${nd.status||'?'}</span></div>
-    <div style="margin-bottom:8px"><span style="color:#555">MAILBOX</span> <span style="color:#0ff">${nd.mailbox_len||0}</span></div>
+    <div style="margin-bottom:2px"><span style="color:#555">MAILBOX</span> <span style="color:#0ff">${nd.mailbox_len||0}</span></div>
+    ${ordInfo}
     <div style="color:#555;font-size:9px;letter-spacing:2px;margin-bottom:4px">STATE</div>
     ${stateRows}
   `;
 }
+
+// ── Timeline & exec-order functions ──────────────────────────────────────────
+async function refreshLastTickOrder() {
+  try {
+    const res = await fetch('/last-tick-order');
+    const entry = await res.json();
+    lastTickOrder.clear();
+    if (entry && entry.cells) {
+      for (const c of entry.cells) {
+        lastTickOrder.set(c.cell_id, c.order);
+      }
+    }
+  } catch(e) { /* ignore */ }
+}
+
+let timelineData = [];
+async function refreshTimeline() {
+  try {
+    const res = await fetch('/timeline');
+    timelineData = await res.json();
+    renderTimelineStrip();
+  } catch(e) { /* ignore */ }
+}
+
+function renderTimelineStrip() {
+  const strip = document.getElementById('timeline-strip');
+  if (!strip) return;
+  const MAX_CHIPS = 30;
+  const total = timelineData.length;
+  const visible = timelineData.slice(-MAX_CHIPS);
+  const overflow = total - visible.length;
+  let html = '';
+  if (overflow > 0) {
+    html += '<span style="font-size:9px;color:#444;flex-shrink:0">+' + overflow + ' older</span>';
+  }
+  for (const entry of visible) {
+    const epStr = String(entry.epoch).padStart(3, '0');
+    html += '<span class="epoch-chip" data-epoch="' + entry.epoch + '" onclick="highlightEpoch(' + entry.epoch + ')">ep:' + epStr + '</span>';
+  }
+  strip.innerHTML = html;
+  strip.scrollLeft = strip.scrollWidth;
+}
+
+window.highlightEpoch = function(epoch) {
+  const entry = timelineData.find(function(e) { return e.epoch === epoch; });
+  if (!entry) return;
+  const cellIds = new Set(entry.cells.map(function(c) { return c.cell_id; }));
+  for (const [id, n] of nodes) {
+    if (cellIds.has(id)) { n.tickAnim = 1.0; }
+  }
+  for (const chip of document.querySelectorAll('.epoch-chip')) {
+    if (parseInt(chip.dataset.epoch) === epoch) {
+      chip.classList.add('pulse');
+      setTimeout(function() { chip.classList.remove('pulse'); }, 800);
+    }
+  }
+};
+
+setInterval(refreshTimeline, 2000);
+refreshTimeline();
 
 animate();
 </script>
