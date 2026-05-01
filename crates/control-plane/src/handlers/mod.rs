@@ -10,6 +10,7 @@ pub mod cells;
 pub mod graph;
 pub mod messages;
 pub mod modules;
+pub mod replay;
 pub mod snapshot;
 pub mod supervisor;
 pub mod tick;
@@ -37,6 +38,12 @@ impl ApiError {
     pub fn locked(msg: impl Into<String>) -> Self {
         // 423 Locked — another tick is in progress
         Self(StatusCode::from_u16(423).unwrap(), msg.into())
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.0.as_u16(), self.1)
     }
 }
 

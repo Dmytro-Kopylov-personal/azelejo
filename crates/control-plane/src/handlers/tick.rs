@@ -56,7 +56,22 @@ pub async fn advance_tick(
     // which becomes a 423 Locked response rather than queuing up a flood of ticks.
     let _tick_guard = state.tick_lock.try_lock()
         .map_err(|_| ApiError::locked("another tick is already in progress"))?;
+    run_tick_inner(&state, true).await.map(Json)
+}
 
+// ── Core tick logic ───────────────────────────────────────────────────────────
+
+/// Executes one tick: increments epoch, runs all Idle cells in topo order.
+///
+/// `record_audit` — when `false`, transitions are executed but receipts are
+/// NOT written to the audit log. Used by the replay engine to avoid polluting
+/// the live audit trail with synthetic replay history.
+///
+/// **Callers must hold `tick_lock` before calling this function.**
+pub(crate) async fn run_tick_inner(
+    state: &Arc<AppState>,
+    record_audit: bool,
+) -> Result<TickResponse, ApiError> {
     // Atomically increment epoch — this is the epoch we are now executing.
     let epoch = state.epoch.fetch_add(1, Ordering::SeqCst) + 1;
 
@@ -373,13 +388,15 @@ pub async fn advance_tick(
             timestamp: Utc::now(),
         };
 
-        if let Err(err) = state.audit.record_transition(&result, &receipt).await {
-            tracing::error!(
-                transition_id = %result.transition_id.0,
-                epoch = epoch,
-                error = %err,
-                "tick audit record failed"
-            );
+        if record_audit {
+            if let Err(err) = state.audit.record_transition(&result, &receipt).await {
+                tracing::error!(
+                    transition_id = %result.transition_id.0,
+                    epoch = epoch,
+                    error = %err,
+                    "tick audit record failed"
+                );
+            }
         }
 
         let status_str = format!("{:?}", result.status);
@@ -391,5 +408,5 @@ pub async fn advance_tick(
         });
     }
 
-    Ok(Json(TickResponse { epoch, results }))
+    Ok(TickResponse { epoch, results })
 }

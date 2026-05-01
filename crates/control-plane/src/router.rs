@@ -4,7 +4,7 @@ use axum::{
 };
 use std::sync::Arc;
 
-use crate::handlers::{audit, cells, graph, messages, modules, snapshot, supervisor, tick};
+use crate::handlers::{audit, cells, graph, messages, modules, replay, snapshot, supervisor, tick};
 use crate::state::AppState;
 
 /// Build the axum router with all API routes wired to real handlers.
@@ -38,6 +38,8 @@ pub fn build(state: Arc<AppState>) -> Router {
         .route("/traces/:trace_id", get(audit::get_trace))
         // Tick mode (M8)
         .route("/tick", post(tick::advance_tick))
+        // Replay
+        .route("/replay", post(replay::replay))
         // Snapshots (Phase I)
         .route("/snapshots", get(snapshot::list_snapshots).post(snapshot::take_snapshot))
         .route("/snapshots/:id", get(snapshot::get_snapshot))
