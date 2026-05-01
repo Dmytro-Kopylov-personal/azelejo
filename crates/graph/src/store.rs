@@ -361,6 +361,92 @@ impl crate::GraphStore for SqlitePetgraphStore {
             .filter_map(|idx| index_to_cell.get(&idx).cloned())
             .collect())
     }
+
+    async fn list_nodes(&self) -> Result<Vec<azulejos_core::snapshot::GraphNode>> {
+        let conn = self.conn.lock().map_err(conn_err)?;
+        let mut stmt = conn
+            .prepare("SELECT cell_id, role FROM graph_nodes")
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        rows.into_iter()
+            .map(|(cell_id_str, role_json)| {
+                Ok(azulejos_core::snapshot::GraphNode {
+                    cell_id: parse_cell_id(&cell_id_str)?,
+                    role: serde_json::from_str(&role_json)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn restore_all(
+        &self,
+        nodes: Vec<azulejos_core::snapshot::GraphNode>,
+        edges: Vec<azulejos_core::graph::Edge>,
+    ) -> Result<()> {
+        {
+            let conn = self.conn.lock().map_err(conn_err)?;
+            conn.execute_batch(
+                "DELETE FROM graph_nodes; DELETE FROM graph_edges;",
+            )
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+            for node in &nodes {
+                let cell_id_str = node.cell_id.0.to_string();
+                let role_json = serde_json::to_string(&node.role)?;
+                conn.execute(
+                    "INSERT INTO graph_nodes (cell_id, role) VALUES (?, ?)",
+                    params![cell_id_str, role_json],
+                )
+                .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+            }
+
+            for edge in &edges {
+                let edge_id_str = edge.id.0.to_string();
+                let from_str = edge.from.0.to_string();
+                let to_str = edge.to.0.to_string();
+                let kind_json = serde_json::to_string(&edge.kind)?;
+                conn.execute(
+                    "INSERT INTO graph_edges (id, from_cell, to_cell, kind_json, active) \
+                     VALUES (?, ?, ?, ?, 1)",
+                    params![edge_id_str, from_str, to_str, kind_json],
+                )
+                .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+            }
+        }
+
+        // Rebuild the in-memory petgraph index from scratch.
+        {
+            let mut graph = self.graph.write().map_err(|e| lock_err("graph", e))?;
+            let mut node_index = self.node_index.write().map_err(|e| lock_err("node_index", e))?;
+            let mut edge_index = self.edge_index.write().map_err(|e| lock_err("edge_index", e))?;
+
+            *graph = petgraph::stable_graph::StableDiGraph::new();
+            node_index.clear();
+            edge_index.clear();
+
+            for node in &nodes {
+                let idx = graph.add_node(node.cell_id.clone());
+                node_index.insert(node.cell_id.clone(), idx);
+            }
+
+            for edge in &edges {
+                if let (Some(&from_idx), Some(&to_idx)) =
+                    (node_index.get(&edge.from), node_index.get(&edge.to))
+                {
+                    let eidx = graph.add_edge(from_idx, to_idx, edge.id.clone());
+                    edge_index.insert(edge.id.clone(), eidx);
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Execute a parameterised SELECT and return a `Vec<Edge>`.
@@ -447,6 +533,20 @@ impl crate::GraphStore for InMemoryGraphStore {
     async fn topological_order(&self) -> Result<Vec<CellId>> {
         debug!("topological_order (no-op → empty)");
         Ok(vec![])
+    }
+
+    async fn list_nodes(&self) -> Result<Vec<azulejos_core::snapshot::GraphNode>> {
+        debug!("list_nodes (no-op → empty)");
+        Ok(vec![])
+    }
+
+    async fn restore_all(
+        &self,
+        _nodes: Vec<azulejos_core::snapshot::GraphNode>,
+        _edges: Vec<azulejos_core::graph::Edge>,
+    ) -> Result<()> {
+        debug!("restore_all (no-op)");
+        Ok(())
     }
 }
 

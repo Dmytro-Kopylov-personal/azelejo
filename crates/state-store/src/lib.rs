@@ -24,6 +24,17 @@ pub trait StateStore: Send + Sync {
 
     /// Full revision history for a cell.
     async fn history(&self, cell_id: &CellId) -> Result<Vec<StateRevision>>;
+
+    /// Dump the current state of every cell in the store.
+    /// Used by the snapshot engine to capture a consistent state image.
+    async fn dump_all(&self) -> Result<Vec<CellState>>;
+
+    /// Replace all cell state with the provided snapshot data.
+    ///
+    /// Clears all existing state (KV and revision history) then re-inserts
+    /// the provided states verbatim. Called exclusively by the snapshot restore
+    /// path while the tick lock is held.
+    async fn restore_all(&self, states: Vec<CellState>) -> Result<()>;
 }
 
 pub mod schema;

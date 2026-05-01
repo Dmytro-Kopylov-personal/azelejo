@@ -59,7 +59,8 @@ fn make_app_with_db(db_path: &str) -> axum::Router {
         messaging:     Arc::new(InProcessMessaging::new()),
         audit:         Arc::new(SqliteAuditLog::new(Arc::clone(&conn))),
         epoch:         Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        tick_lock:     Arc::new(tokio::sync::Mutex::new(())),
+        tick_lock:      Arc::new(tokio::sync::Mutex::new(())),
+        snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
     });
     router::build(state)
 }

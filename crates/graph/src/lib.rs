@@ -38,6 +38,20 @@ pub trait GraphStore: Send + Sync {
     ///
     /// Returns an error if the graph contains a cycle.
     async fn topological_order(&self) -> Result<Vec<CellId>>;
+
+    /// Dump all registered graph nodes (cell_id + role).
+    /// Used by the snapshot engine.
+    async fn list_nodes(&self) -> Result<Vec<azulejos_core::snapshot::GraphNode>>;
+
+    /// Replace all nodes and edges with the provided snapshot data.
+    ///
+    /// Clears all existing nodes and edges, then re-inserts the provided data verbatim.
+    /// Called exclusively by the snapshot restore path while the tick lock is held.
+    async fn restore_all(
+        &self,
+        nodes: Vec<azulejos_core::snapshot::GraphNode>,
+        edges: Vec<Edge>,
+    ) -> Result<()>;
 }
 
 pub mod schema;

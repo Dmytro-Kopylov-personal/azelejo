@@ -17,6 +17,9 @@ pub enum AzulejosError {
     #[error("receipt not found: {0}")]
     ReceiptNotFound(String),
 
+    #[error("snapshot not found: {0}")]
+    SnapshotNotFound(String),
+
     #[error("interaction denied: {0}")]
     InteractionDenied(String),
 

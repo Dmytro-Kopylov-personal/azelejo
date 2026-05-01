@@ -92,6 +92,19 @@ impl crate::StateStore for InMemoryStateStore {
         // History is not tracked in-memory in M1.
         Ok(vec![])
     }
+
+    async fn dump_all(&self) -> Result<Vec<CellState>> {
+        Ok(self.states.read().await.values().cloned().collect())
+    }
+
+    async fn restore_all(&self, states: Vec<CellState>) -> Result<()> {
+        let mut map = self.states.write().await;
+        map.clear();
+        for state in states {
+            map.insert(state.cell_id.clone(), state);
+        }
+        Ok(())
+    }
 }
 
 /// Apply a single `PatchOp` to the state data map.
