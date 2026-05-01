@@ -696,17 +696,19 @@ On Conflict: Cell Executor retries (up to MAX_TRANSITION_RETRIES=3, fresh state 
              On exhaustion: dead-letter message + log ConflictExhausted to Audit
 ```
 
-### 4.2 Future: tick / epoch mode
+### 4.2 Tick / epoch mode
 
-Not in scope for v0. Noted here for architectural continuity.
+Implemented. Available via `POST /tick`.
 
 In tick mode:
-- all inputs for tick `T` are collected before execution begins
-- eligible cells execute against a snapshot of state at tick `T`
-- transitions are committed into tick `T+1`
-- deterministic: same inputs always produce same outputs for a tick
+- the global epoch counter is atomically incremented
+- all Idle cells execute in topological order (sources before sinks)
+- each cell receives a `TickPayload { epoch }` — WASM modules can check this field to distinguish tick-triggered transitions from direct invocations
+- cells that are not Idle (Running, Suspended, Terminated) are skipped
+- the tick is serialized: only one epoch executes at a time (`423 Locked` if concurrent)
+- the full execution pipeline runs for each cell: mailbox drain → WASM execute → state commit → message routing → policy enforcement → receipt recording
 
-The async/reactive model is designed to be compatible with tick mode. The key invariant —
+The async/reactive model remains fully supported alongside tick mode. The key invariant —
 cells do not share state, all interaction is explicit — holds in both models.
 
 ---
@@ -807,7 +809,7 @@ in the schema marks the extension point.
 | M5 | Messaging: channels, mailboxes, graph-validated routing | messaging, graph, policy |
 | M6 | Swarm examples: multi-cell flows, trace graphs | examples/, all crates exercised | ✓ |
 | M7 | Trust metadata: module digests, policy digests, receipt format | audit, policy, core |
-| M8 | Tick mode (experimental): epoch execution, deterministic next-tick | runtime (new mode), core |
+| M8 | Tick mode: epoch execution, topological ordering, serialized tick, per-cell receipts | runtime, control-plane, core | ✓ |
 
 ---
 
