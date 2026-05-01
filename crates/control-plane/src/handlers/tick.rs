@@ -189,12 +189,27 @@ pub(crate) async fn run_tick_inner(
 
         if result.status == TransitionStatus::Ok {
             // Phase 5: enforce state_permissions before committing.
-            if !result.state_patch.ops.is_empty()
-                && matches!(
-                    cell.policy.state_permissions,
-                    StatePermissions::None | StatePermissions::Read
-                )
-            {
+            // Use per-key overrides when available, falling back to global state_permissions.
+            let policy = &cell.policy;
+            let effective_permission = |key: &str| -> &StatePermissions {
+                policy
+                    .state_key_permissions
+                    .iter()
+                    .find(|p| p.key == key)
+                    .map(|p| &p.permission)
+                    .unwrap_or(&policy.state_permissions)
+            };
+            let write_blocked = result.state_patch.ops.iter().any(|op| {
+                use azulejos_core::state::PatchOp;
+                let key = match op {
+                    PatchOp::Set { key, .. } => key.as_str(),
+                    PatchOp::Delete { key } => key.as_str(),
+                    PatchOp::Increment { key, .. } => key.as_str(),
+                    PatchOp::Append { key, .. } => key.as_str(),
+                };
+                matches!(effective_permission(key), StatePermissions::None | StatePermissions::Read)
+            });
+            if write_blocked {
                 tracing::warn!(
                     cell_id = %cell_id,
                     role = ?cell.role,
