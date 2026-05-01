@@ -57,6 +57,7 @@ fn make_app() -> axum::Router {
         graph:         Arc::new(graph::store::SqlitePetgraphStore::new(Arc::clone(&conn)).unwrap()),
         messaging:     Arc::new(messaging::mailbox::InProcessMessaging::new()),
         audit:         Arc::new(audit::sqlite::SqliteAuditLog::new(Arc::clone(&conn))),
+        policy_engine: Arc::new(policy::engine::DefaultPolicyEngine),
         epoch:         Arc::new(AtomicU64::new(0)),
         tick_lock:     Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),

@@ -13,6 +13,7 @@ state-store    = { path = "../../crates/state-store" }
 graph          = { path = "../../crates/graph" }
 messaging      = { path = "../../crates/messaging" }
 audit          = { path = "../../crates/audit" }
+policy         = { path = "../../crates/policy" }
 
 # Async runtime
 tokio          = { workspace = true }

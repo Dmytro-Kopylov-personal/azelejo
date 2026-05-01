@@ -327,6 +327,36 @@ pub(crate) async fn run_tick_inner(
                 }
             }
 
+            // Phase 6: enforce channel permissions via policy engine.
+            let send_ok = state.policy_engine
+                .check_channel_send(&cell.policy, &msg.channel_id)
+                .await
+                .unwrap_or(false);
+            let recv_ok = if let Ok(ref to_cell) = state.cell_registry.get(&msg.to).await {
+                state.policy_engine
+                    .check_channel_receive(&to_cell.policy, &msg.channel_id)
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if !send_ok || !recv_ok {
+                tracing::warn!(
+                    cell_id = %cell_id,
+                    channel = %msg.channel_id.0,
+                    send_ok,
+                    recv_ok,
+                    "message blocked by policy"
+                );
+                message_outcomes.push(MessageOutcome {
+                    message_id: msg.id.clone(),
+                    to: msg.to.clone(),
+                    channel_id: msg.channel_id.clone(),
+                    status: MessageDeliveryStatus::Dropped(DropReason::PolicyDenied),
+                });
+                continue;
+            }
+
             match state.messaging.publish(msg.clone()).await {
                 Ok(outcome) => message_outcomes.push(outcome),
                 Err(e) => {

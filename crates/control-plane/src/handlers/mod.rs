@@ -39,6 +39,10 @@ impl ApiError {
         // 423 Locked — another tick is in progress
         Self(StatusCode::from_u16(423).unwrap(), msg.into())
     }
+
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self(StatusCode::FORBIDDEN, msg.into())
+    }
 }
 
 impl std::fmt::Display for ApiError {
