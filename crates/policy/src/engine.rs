@@ -31,8 +31,10 @@ impl crate::PolicyEngine for DefaultPolicyEngine {
                 }
             }
         }
-        // Fall back to allowed_channels
-        Ok(policy.allowed_channels.contains(channel))
+        // Fall back to allowed_channels.
+        // Empty list = no restriction (permissive default).
+        // Non-empty list = explicit allowlist; only listed channels are permitted.
+        Ok(policy.allowed_channels.is_empty() || policy.allowed_channels.contains(channel))
     }
 
     async fn check_channel_receive(&self, policy: &Policy, channel: &ChannelId) -> Result<bool> {
@@ -56,8 +58,9 @@ impl crate::PolicyEngine for DefaultPolicyEngine {
                 }
             }
         }
-        // Fall back to allowed_channels
-        Ok(policy.allowed_channels.contains(channel))
+        // Fall back to allowed_channels.
+        // Empty list = no restriction (permissive default).
+        Ok(policy.allowed_channels.is_empty() || policy.allowed_channels.contains(channel))
     }
 
     fn check_rules<'a>(

@@ -37,6 +37,9 @@ pub trait CellRegistry: Send + Sync {
     /// Clears all existing cells then re-registers the provided cells verbatim.
     /// Called exclusively by the snapshot restore path while the tick lock is held.
     async fn restore_all(&self, cells: Vec<Cell>) -> Result<()>;
+
+    /// Update the policy for a cell (creates a new policy digest; old audit receipts remain valid).
+    async fn update_policy(&self, id: &CellId, policy: azulejos_core::policy::Policy) -> Result<()>;
 }
 
 /// In-memory `CellRegistry` backed by a `RwLock<HashMap>`.
@@ -112,6 +115,17 @@ impl CellRegistry for InMemoryCellRegistry {
             map.insert(cell.id.clone(), cell);
         }
         Ok(())
+    }
+
+    async fn update_policy(&self, id: &CellId, policy: azulejos_core::policy::Policy) -> Result<()> {
+        let mut map = self.cells.write().await;
+        match map.get_mut(id) {
+            Some(cell) => {
+                cell.policy = policy;
+                Ok(())
+            }
+            None => Err(AzulejosError::CellNotFound(id.to_string())),
+        }
     }
 }
 
@@ -336,5 +350,27 @@ impl CellRegistry for SqliteCellRegistry {
         }
 
         Ok(())
+    }
+
+    async fn update_policy(&self, id: &CellId, policy: azulejos_core::policy::Policy) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
+        let id_str = cid_str(id);
+        let policy_json = serde_json::to_string(&policy)?;
+
+        let affected = conn
+            .execute(
+                "UPDATE cells SET policy_json = ? WHERE id = ?",
+                rusqlite::params![&policy_json, &id_str],
+            )
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        if affected == 0 {
+            Err(AzulejosError::CellNotFound(id_str))
+        } else {
+            Ok(())
+        }
     }
 }
