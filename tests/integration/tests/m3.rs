@@ -73,6 +73,7 @@ fn make_app_with_audit() -> (axum::Router, Arc<InMemoryAuditLog>) {
         graph:         Arc::new(InMemoryGraphStore),
         messaging:     Arc::new(InProcessMessaging::new()),
         audit:         Arc::clone(&audit) as Arc<dyn audit::AuditLog>,
+        policy_engine: Arc::new(policy::engine::DefaultPolicyEngine),
         epoch:         Arc::new(std::sync::atomic::AtomicU64::new(0)),
         tick_lock:      Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),

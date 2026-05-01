@@ -15,6 +15,7 @@ state-store        = { workspace = true }
 graph              = { workspace = true }
 messaging          = { workspace = true }
 audit              = { workspace = true }
+policy             = { workspace = true }
 axum               = { workspace = true }
 tokio              = { workspace = true }
 serde              = { workspace = true }

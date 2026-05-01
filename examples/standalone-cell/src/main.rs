@@ -101,6 +101,7 @@ fn build_stack() -> Result<Arc<AppState>> {
         ),
         messaging: Arc::new(InProcessMessaging::new()),
         audit: Arc::new(SqliteAuditLog::new(Arc::clone(&conn))),
+        policy_engine: Arc::new(policy::engine::DefaultPolicyEngine),
         epoch: Default::default(),
         tick_lock: Default::default(),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),

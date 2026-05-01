@@ -102,6 +102,18 @@ pub async fn publish_message(
         ));
     }
 
+    // Enforce channel permissions via policy engine.
+    let recv_ok = state.policy_engine
+        .check_channel_receive(&to_cell.policy, &req.channel)
+        .await
+        .unwrap_or(false);
+    if !recv_ok {
+        return Err(ApiError::forbidden(format!(
+            "channel '{}' not permitted by cell policy",
+            req.channel.0
+        )));
+    }
+
     let payload = serde_json::to_vec(&req.payload)
         .map_err(|e| ApiError::bad_request(format!("payload serialization failed: {e}")))?;
 

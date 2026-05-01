@@ -20,6 +20,7 @@ pub struct AppState {
     pub graph: Arc<dyn GraphStore>,
     pub messaging: Arc<dyn MessagingLayer>,
     pub audit: Arc<dyn AuditLog>,
+    pub policy_engine: Arc<dyn policy::PolicyEngine>,
     /// Monotonically incrementing global epoch counter.
     /// Each `POST /tick` atomically increments this and executes all idle cells
     /// in topological order for that epoch.
