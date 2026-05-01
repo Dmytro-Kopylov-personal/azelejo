@@ -49,6 +49,15 @@ pub struct PolicySpec {
     /// Additional evaluable rules. Default: empty (no extra restrictions).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<PolicyRule>,
+    /// Scoped per-channel send/receive capabilities.
+    /// If non-empty, takes precedence over `allowed_channels` for channels listed here.
+    /// Channels NOT listed still fall back to `allowed_channels` logic.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channel_capabilities: Vec<ChannelCapability>,
+    /// Per-key state permission overrides.
+    /// First matching key wins; falls back to `state_permissions` if no match.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub state_key_permissions: Vec<StateKeyPermission>,
 }
 
 /// Execution constraints and permissions for a cell.
@@ -71,6 +80,10 @@ pub struct Policy {
     pub allowed_effects: Vec<EffectKind>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<PolicyRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channel_capabilities: Vec<ChannelCapability>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub state_key_permissions: Vec<StateKeyPermission>,
     /// SHA-256 of `ContentDigest::of_json(&PolicySpec { .. })`.
     /// Verifiable: reconstruct `PolicySpec` from these fields and re-hash.
     pub digest: ContentDigest,
@@ -93,6 +106,8 @@ impl Policy {
             state_permissions: spec.state_permissions,
             allowed_effects: spec.allowed_effects,
             rules: spec.rules,
+            channel_capabilities: spec.channel_capabilities,
+            state_key_permissions: spec.state_key_permissions,
             digest,
         })
     }
@@ -108,6 +123,8 @@ impl Policy {
             state_permissions: self.state_permissions.clone(),
             allowed_effects: self.allowed_effects.clone(),
             rules: self.rules.clone(),
+            channel_capabilities: self.channel_capabilities.clone(),
+            state_key_permissions: self.state_key_permissions.clone(),
         }
     }
 
@@ -122,6 +139,8 @@ impl Policy {
             state_permissions: StatePermissions::ReadWrite,
             allowed_effects: vec![],
             rules: vec![],
+            channel_capabilities: vec![],
+            state_key_permissions: vec![],
         })
     }
 
@@ -136,6 +155,8 @@ impl Policy {
             state_permissions: StatePermissions::ReadWrite,
             allowed_effects: vec![EffectKind::Log],
             rules: vec![],
+            channel_capabilities: vec![],
+            state_key_permissions: vec![],
         })
     }
 
@@ -150,6 +171,8 @@ impl Policy {
             state_permissions: StatePermissions::ReadWrite,
             allowed_effects: vec![EffectKind::Metric],
             rules: vec![],
+            channel_capabilities: vec![],
+            state_key_permissions: vec![],
         })
     }
 
@@ -164,6 +187,8 @@ impl Policy {
             state_permissions: StatePermissions::ReadWrite,
             allowed_effects: vec![EffectKind::ExternalHttp, EffectKind::Log],
             rules: vec![],
+            channel_capabilities: vec![],
+            state_key_permissions: vec![],
         })
     }
 
@@ -178,6 +203,8 @@ impl Policy {
             state_permissions: StatePermissions::Read,
             allowed_effects: vec![EffectKind::Log],
             rules: vec![],
+            channel_capabilities: vec![],
+            state_key_permissions: vec![],
         })
     }
 

@@ -10,6 +10,10 @@ pub struct DefaultPolicyEngine;
 #[async_trait::async_trait]
 impl crate::PolicyEngine for DefaultPolicyEngine {
     async fn check_channel_send(&self, policy: &Policy, channel: &ChannelId) -> Result<bool> {
+        // channel_capabilities take precedence over rules and allowed_channels
+        if let Some(cap) = policy.channel_capabilities.iter().find(|c| &c.channel_id == channel) {
+            return Ok(cap.can_send);
+        }
         // Explicit deny overrides everything
         for rule in &policy.rules {
             if let PolicyRule::ChannelDeny { channel: c } = rule {
@@ -31,6 +35,10 @@ impl crate::PolicyEngine for DefaultPolicyEngine {
     }
 
     async fn check_channel_receive(&self, policy: &Policy, channel: &ChannelId) -> Result<bool> {
+        // channel_capabilities take precedence over rules and allowed_channels
+        if let Some(cap) = policy.channel_capabilities.iter().find(|c| &c.channel_id == channel) {
+            return Ok(cap.can_receive);
+        }
         // Explicit deny overrides everything
         for rule in &policy.rules {
             if let PolicyRule::ChannelDeny { channel: c } = rule {
