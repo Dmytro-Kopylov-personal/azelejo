@@ -1,7 +1,8 @@
 use axum::{extract::State, Json};
 use azulejos_core::cell::CellStatus;
 use azulejos_core::graph::{EdgeKind, NodeRole};
-use azulejos_core::ids::{ContentDigest, TraceId};
+use azulejos_core::ids::{ChannelId, ContentDigest, TraceId};
+use std::collections::HashMap;
 use azulejos_core::message::{DropReason, MessageDeliveryStatus, MessageOutcome};
 use azulejos_core::policy::StatePermissions;
 use azulejos_core::receipt::Receipt;
@@ -258,6 +259,8 @@ pub(crate) async fn run_tick_inner(
         // For each emitted message, validate against the graph and enforce role constraints,
         // then publish or record as Dropped.
         let mut message_outcomes: Vec<MessageOutcome> = Vec::new();
+        // Track messages sent per channel this tick for rate limit enforcement.
+        let mut messages_this_tick: HashMap<ChannelId, u32> = HashMap::new();
         for msg in result.emitted.iter() {
             // Phase 4: Actuator cells must not emit messages.
             if cell.role == NodeRole::Actuator {
@@ -371,6 +374,36 @@ pub(crate) async fn run_tick_inner(
                 });
                 continue;
             }
+
+            // Phase 7: enforce ChannelRateLimit rules before delivery.
+            let policy_context = policy::PolicyEvalContext {
+                current_state: &state_before_data,
+                messages_sent_this_tick: &messages_this_tick,
+            };
+            let violations = state.policy_engine.check_rules(&cell.policy, &policy_context);
+            let rate_limited = violations.iter().any(|v| {
+                matches!(
+                    &v.rule,
+                    azulejos_core::policy::PolicyRule::ChannelRateLimit { channel, .. }
+                        if channel == &msg.channel_id
+                )
+            });
+            if rate_limited {
+                tracing::warn!(
+                    cell_id = %cell_id,
+                    channel = %msg.channel_id.0,
+                    "message dropped: channel rate limit exceeded"
+                );
+                message_outcomes.push(MessageOutcome {
+                    message_id: msg.id.clone(),
+                    to: msg.to.clone(),
+                    channel_id: msg.channel_id.clone(),
+                    status: MessageDeliveryStatus::Dropped(DropReason::PolicyDenied),
+                });
+                continue;
+            }
+            // Increment per-channel counter after passing the rate limit check.
+            *messages_this_tick.entry(msg.channel_id.clone()).or_insert(0) += 1;
 
             match state.messaging.publish(msg.clone()).await {
                 Ok(outcome) => message_outcomes.push(outcome),
