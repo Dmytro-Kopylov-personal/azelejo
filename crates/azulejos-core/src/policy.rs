@@ -1,6 +1,33 @@
 use crate::ids::{ChannelId, ContentDigest, PolicyId};
 use serde::{Deserialize, Serialize};
 
+/// A single evaluable rule attached to a policy.
+/// Rules are evaluated by the PolicyEngine at runtime using PolicyEvalContext.
+/// Empty rules list = same behaviour as today (no additional restrictions).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PolicyRule {
+    /// Limit messages sent on a specific channel to at most N per tick.
+    ChannelRateLimit {
+        channel: ChannelId,
+        max_per_tick: u32,
+    },
+    /// Drop state write ops for `key` when current value of `key` exceeds `max_value`.
+    /// Applies only to Int state values; ignored for other types.
+    StateWriteGuard {
+        key: String,
+        max_value: i64,
+    },
+    /// Explicitly allow send AND receive on this channel (additive, complements allowed_channels).
+    ChannelAllow {
+        channel: ChannelId,
+    },
+    /// Explicitly deny send AND receive on this channel (overrides allowed_channels).
+    ChannelDeny {
+        channel: ChannelId,
+    },
+}
+
 /// The verifiable constraint fields of a `Policy`.
 ///
 /// This struct contains exactly the fields that are hashed to produce
@@ -19,6 +46,9 @@ pub struct PolicySpec {
     pub allowed_channels: Vec<ChannelId>,
     pub state_permissions: StatePermissions,
     pub allowed_effects: Vec<EffectKind>,
+    /// Additional evaluable rules. Default: empty (no extra restrictions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<PolicyRule>,
 }
 
 /// Execution constraints and permissions for a cell.
@@ -39,6 +69,8 @@ pub struct Policy {
     pub allowed_channels: Vec<ChannelId>,
     pub state_permissions: StatePermissions,
     pub allowed_effects: Vec<EffectKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<PolicyRule>,
     /// SHA-256 of `ContentDigest::of_json(&PolicySpec { .. })`.
     /// Verifiable: reconstruct `PolicySpec` from these fields and re-hash.
     pub digest: ContentDigest,
@@ -60,6 +92,7 @@ impl Policy {
             allowed_channels: spec.allowed_channels,
             state_permissions: spec.state_permissions,
             allowed_effects: spec.allowed_effects,
+            rules: spec.rules,
             digest,
         })
     }
@@ -74,6 +107,7 @@ impl Policy {
             allowed_channels: self.allowed_channels.clone(),
             state_permissions: self.state_permissions.clone(),
             allowed_effects: self.allowed_effects.clone(),
+            rules: self.rules.clone(),
         }
     }
 
@@ -87,6 +121,7 @@ impl Policy {
             allowed_channels: vec![],
             state_permissions: StatePermissions::ReadWrite,
             allowed_effects: vec![],
+            rules: vec![],
         })
     }
 
@@ -100,6 +135,7 @@ impl Policy {
             allowed_channels: vec![],
             state_permissions: StatePermissions::ReadWrite,
             allowed_effects: vec![EffectKind::Log],
+            rules: vec![],
         })
     }
 
@@ -113,6 +149,7 @@ impl Policy {
             allowed_channels: vec![],
             state_permissions: StatePermissions::ReadWrite,
             allowed_effects: vec![EffectKind::Metric],
+            rules: vec![],
         })
     }
 
@@ -126,6 +163,7 @@ impl Policy {
             allowed_channels: vec![],
             state_permissions: StatePermissions::ReadWrite,
             allowed_effects: vec![EffectKind::ExternalHttp, EffectKind::Log],
+            rules: vec![],
         })
     }
 
@@ -139,6 +177,7 @@ impl Policy {
             allowed_channels: vec![],
             state_permissions: StatePermissions::Read,
             allowed_effects: vec![EffectKind::Log],
+            rules: vec![],
         })
     }
 
@@ -169,6 +208,24 @@ pub enum EffectKind {
     Metric,
     ExternalHttp,
     // Extend as needed
+}
+
+/// Scoped capability for a specific channel.
+/// Takes precedence over the legacy `allowed_channels` field when non-empty.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChannelCapability {
+    pub channel_id: ChannelId,
+    pub can_send: bool,
+    pub can_receive: bool,
+}
+
+/// Per-key state access override.
+/// Evaluated before the global `state_permissions` field.
+/// Only exact key matches are supported in Phase II.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StateKeyPermission {
+    pub key: String,
+    pub permission: StatePermissions,
 }
 
 #[cfg(test)]
