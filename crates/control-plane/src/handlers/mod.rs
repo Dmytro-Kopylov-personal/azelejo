@@ -11,6 +11,7 @@ pub mod graph;
 pub mod messages;
 pub mod modules;
 pub mod replay;
+pub mod simulate;
 pub mod snapshot;
 pub mod supervisor;
 pub mod tick;

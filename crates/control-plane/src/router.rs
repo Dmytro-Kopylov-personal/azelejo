@@ -1,10 +1,10 @@
 use axum::{
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Router,
 };
 use std::sync::Arc;
 
-use crate::handlers::{audit, cells, graph, messages, modules, replay, snapshot, supervisor, tick};
+use crate::handlers::{audit, cells, graph, messages, modules, replay, simulate, snapshot, supervisor, tick};
 use crate::state::AppState;
 
 /// Build the axum router with all API routes wired to real handlers.
@@ -19,9 +19,17 @@ pub fn build(state: Arc<AppState>) -> Router {
             get(cells::list_cells).post(cells::create_cell),
         )
         .route("/cells/:id", get(cells::get_cell))
+        .route(
+            "/cells/:id/policy",
+            get(cells::get_cell_policy).put(cells::update_cell_policy),
+        )
         .route("/cells/:id/invoke", post(cells::invoke_cell))
         // Supervisor actions
         .route("/cells/:id/action", post(supervisor::supervisor_action))
+        // Lifecycle admin
+        .route("/cells/:id/suspend", post(cells::suspend_cell))
+        .route("/cells/:id/restart", post(cells::restart_cell))
+        .route("/cells/:id/terminate", post(cells::terminate_cell))
         // Graph
         .route(
             "/graph/edges",
@@ -40,6 +48,8 @@ pub fn build(state: Arc<AppState>) -> Router {
         .route("/tick", post(tick::advance_tick))
         // Replay
         .route("/replay", post(replay::replay))
+        // Policy simulation (Phase II §6.3)
+        .route("/simulate", post(simulate::simulate))
         // Snapshots (Phase I)
         .route("/snapshots", get(snapshot::list_snapshots).post(snapshot::take_snapshot))
         .route("/snapshots/:id", get(snapshot::get_snapshot))
