@@ -10,6 +10,7 @@ pub mod cells;
 pub mod graph;
 pub mod messages;
 pub mod modules;
+pub mod snapshot;
 pub mod supervisor;
 pub mod tick;
 
@@ -54,6 +55,7 @@ impl From<azulejos_core::error::AzulejosError> for ApiError {
             AzulejosError::EdgeNotFound(_) => Self::not_found(e.to_string()),
             AzulejosError::AuditRecordNotFound(_) => Self::not_found(e.to_string()),
             AzulejosError::ReceiptNotFound(_) => Self::not_found(e.to_string()),
+            AzulejosError::SnapshotNotFound(_) => Self::not_found(e.to_string()),
             AzulejosError::CellNotIdle(_) => Self::conflict(e.to_string()),
             AzulejosError::RevisionConflict { .. } => Self::conflict(e.to_string()),
             AzulejosError::GraphCycle(_) => Self::conflict(e.to_string()),

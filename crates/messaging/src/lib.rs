@@ -24,6 +24,21 @@ pub trait MessagingLayer: Send + Sync {
 
     /// Return the current number of messages in a cell's mailbox.
     async fn mailbox_len(&self, cell_id: &CellId) -> Result<usize>;
+
+    /// Dump all non-empty mailboxes.
+    /// Used by the snapshot engine.
+    async fn dump_all_mailboxes(
+        &self,
+    ) -> Result<std::collections::HashMap<CellId, Vec<Message>>>;
+
+    /// Replace all mailboxes with the provided snapshot data.
+    ///
+    /// Clears all existing queued messages then restores from the provided map.
+    /// Called exclusively by the snapshot restore path while the tick lock is held.
+    async fn restore_mailboxes(
+        &self,
+        mailboxes: std::collections::HashMap<CellId, Vec<Message>>,
+    ) -> Result<()>;
 }
 
 pub mod mailbox;

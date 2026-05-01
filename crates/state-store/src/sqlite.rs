@@ -341,5 +341,132 @@ impl crate::StateStore for SqliteStateStore {
 
         Ok(revisions)
     }
+
+    async fn dump_all(&self) -> Result<Vec<CellState>> {
+        debug!("dumping all cell states from SQLite");
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
+
+        // Get all distinct cell_ids that have state.
+        let cell_ids: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT cell_id FROM state_kv UNION SELECT DISTINCT cell_id FROM state_revisions")
+                .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+            let rows = stmt.query_map([], |row| row.get(0))
+                .map_err(|e| AzulejosError::Storage(e.to_string()))?
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+            rows
+        };
+
+        let mut states = Vec::with_capacity(cell_ids.len());
+        for cid in cell_ids {
+            let cell_id = Uuid::parse_str(&cid)
+                .map(azulejos_core::ids::CellId)
+                .map_err(|e| AzulejosError::Storage(format!("invalid cell_id '{cid}': {e}")))?;
+
+            let data = load_kv(&conn, &cid)?;
+
+            let revision: u64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(revision), 0) FROM state_revisions WHERE cell_id = ?",
+                    [&cid],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|e| AzulejosError::Storage(e.to_string()))
+                .and_then(rev_from_db)?;
+
+            let (updated_by, updated_at) = if revision > 0 {
+                let (tid_str, committed_at): (String, String) = conn
+                    .query_row(
+                        "SELECT transition_id, committed_at \
+                         FROM state_revisions WHERE cell_id = ? AND revision = ?",
+                        rusqlite::params![&cid, rev_to_db(revision)?],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+                let tid = parse_transition_id(&tid_str)?;
+                let ts = chrono::DateTime::parse_from_rfc3339(&committed_at)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .map_err(|e| AzulejosError::Storage(format!(
+                        "invalid timestamp '{committed_at}': {e}"
+                    )))?;
+                (tid, ts)
+            } else {
+                (TransitionId::new(), Utc::now())
+            };
+
+            let digest = ContentDigest::of_json(&data).map_err(AzulejosError::Serialization)?;
+
+            states.push(CellState {
+                cell_id,
+                revision,
+                data,
+                digest,
+                updated_at,
+                updated_by,
+            });
+        }
+
+        Ok(states)
+    }
+
+    async fn restore_all(&self, states: Vec<CellState>) -> Result<()> {
+        debug!(count = states.len(), "restoring all cell states to SQLite");
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
+
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        // Clear existing state.
+        tx.execute_batch("DELETE FROM state_kv; DELETE FROM state_revisions;")
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        // Re-insert from snapshot.
+        for state in &states {
+            let cid = state.cell_id.0.to_string();
+            for (key, value) in &state.data {
+                let value_json = serde_json::to_string(value)?;
+                tx.execute(
+                    "INSERT INTO state_kv (cell_id, key, value_json) VALUES (?, ?, ?)",
+                    rusqlite::params![&cid, key, &value_json],
+                )
+                .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+            }
+
+            if state.revision > 0 {
+                let now = state.updated_at.to_rfc3339();
+                let tid_str = state.updated_by.0.to_string();
+                let digest_str = state.digest.0.clone();
+                // Store a single synthetic revision entry capturing current state.
+                tx.execute(
+                    "INSERT INTO state_revisions \
+                     (cell_id, revision, transition_id, patch_json, digest_before, digest_after, committed_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    rusqlite::params![
+                        &cid,
+                        rev_to_db(state.revision)?,
+                        &tid_str,
+                        "[]",
+                        &digest_str,
+                        &digest_str,
+                        &now
+                    ],
+                )
+                .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        Ok(())
+    }
 }
 

@@ -113,4 +113,38 @@ impl crate::MessagingLayer for InProcessMessaging {
             .map_err(|e| AzulejosError::Internal(format!("mailbox lock poisoned: {e}")))?;
         Ok(mailboxes.get(cell_id).map(|q| q.len()).unwrap_or(0))
     }
+
+    async fn dump_all_mailboxes(
+        &self,
+    ) -> Result<std::collections::HashMap<CellId, Vec<Message>>> {
+        let mailboxes = self
+            .mailboxes
+            .read()
+            .map_err(|e| AzulejosError::Internal(format!("mailbox lock poisoned: {e}")))?;
+
+        Ok(mailboxes
+            .iter()
+            .filter(|(_, q)| !q.is_empty())
+            .map(|(cell_id, q)| (cell_id.clone(), q.iter().cloned().collect()))
+            .collect())
+    }
+
+    async fn restore_mailboxes(
+        &self,
+        mailboxes: std::collections::HashMap<CellId, Vec<Message>>,
+    ) -> Result<()> {
+        let mut guard = self
+            .mailboxes
+            .write()
+            .map_err(|e| AzulejosError::Internal(format!("mailbox lock poisoned: {e}")))?;
+
+        guard.clear();
+        for (cell_id, messages) in mailboxes {
+            if !messages.is_empty() {
+                guard.insert(cell_id, messages.into_iter().collect());
+            }
+        }
+
+        Ok(())
+    }
 }

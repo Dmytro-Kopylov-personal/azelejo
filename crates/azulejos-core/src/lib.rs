@@ -6,6 +6,7 @@ pub mod policy;
 pub mod message;
 pub mod graph;
 pub mod receipt;
+pub mod snapshot;
 pub mod error;
 
 pub use ids::*;
@@ -16,4 +17,5 @@ pub use policy::*;
 pub use message::*;
 pub use graph::*;
 pub use receipt::*;
+pub use snapshot::*;
 pub use error::*;

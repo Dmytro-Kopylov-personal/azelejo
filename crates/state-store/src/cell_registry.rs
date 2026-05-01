@@ -31,6 +31,12 @@ pub trait CellRegistry: Send + Sync {
     /// idle (status conflict) or not found. This prevents the TOCTOU race where
     /// two concurrent invoke requests both observe `Idle` before either sets `Running`.
     async fn try_claim_running(&self, id: &CellId) -> Result<()>;
+
+    /// Replace all cells with the provided snapshot data.
+    ///
+    /// Clears all existing cells then re-registers the provided cells verbatim.
+    /// Called exclusively by the snapshot restore path while the tick lock is held.
+    async fn restore_all(&self, cells: Vec<Cell>) -> Result<()>;
 }
 
 /// In-memory `CellRegistry` backed by a `RwLock<HashMap>`.
@@ -97,6 +103,15 @@ impl CellRegistry for InMemoryCellRegistry {
                 Ok(())
             }
         }
+    }
+
+    async fn restore_all(&self, cells: Vec<Cell>) -> Result<()> {
+        let mut map = self.cells.write().await;
+        map.clear();
+        for cell in cells {
+            map.insert(cell.id.clone(), cell);
+        }
+        Ok(())
     }
 }
 
@@ -294,6 +309,31 @@ impl CellRegistry for SqliteCellRegistry {
 
         tx.commit()
             .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        Ok(())
+    }
+
+    async fn restore_all(&self, cells: Vec<Cell>) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
+
+        conn.execute("DELETE FROM cells", [])
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        for cell in cells {
+            let id = cid_str(&cell.id);
+            let module_id = serde_json::to_string(&cell.module_id)?;
+            let policy_json = serde_json::to_string(&cell.policy)?;
+            let role = serde_json::to_string(&cell.role)?;
+            let status = serde_json::to_string(&cell.status)?;
+            conn.execute(
+                "INSERT INTO cells (id, module_id, policy_json, role, status) VALUES (?, ?, ?, ?, ?)",
+                rusqlite::params![&id, &module_id, &policy_json, &role, &status],
+            )
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+        }
 
         Ok(())
     }

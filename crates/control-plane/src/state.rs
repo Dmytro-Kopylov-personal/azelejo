@@ -9,6 +9,8 @@ use runtime::module_store::ModuleStore;
 use runtime::WasmRuntime;
 use state_store::{CellRegistry, StateStore};
 
+use crate::snapshot_store::SnapshotStore;
+
 /// Shared application state threaded through all axum handlers.
 pub struct AppState {
     pub runtime: Arc<dyn WasmRuntime>,
@@ -24,5 +26,8 @@ pub struct AppState {
     pub epoch: Arc<AtomicU64>,
     /// Serialises concurrent tick requests: only one tick epoch may be in-flight
     /// at a time. Prevents interleaved execution and double-counting of cells.
+    /// Also acquired by snapshot take/restore to ensure consistent state.
     pub tick_lock: Arc<Mutex<()>>,
+    /// In-memory store for point-in-time runtime snapshots.
+    pub snapshot_store: Arc<dyn SnapshotStore>,
 }
