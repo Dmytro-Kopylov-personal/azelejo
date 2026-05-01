@@ -3,10 +3,13 @@
 //! Terminal (TUI) alternative to viz-3d. Same in-process engine, ratatui UI.
 //!
 //! Keyboard:
-//!   T / Enter — single tick
-//!   A         — toggle auto-tick
-//!   + / -     — change auto-tick speed
-//!   Q / Esc   — quit
+//!   T / Enter     — single tick
+//!   A             — toggle auto-tick
+//!   + / -         — change auto-tick speed
+//!   Q / Esc       — quit
+//!   Space / V     — toggle History mode (epoch timeline)
+//!   ← / H         — step back one epoch (in History mode)
+//!   → / L         — step forward one epoch / back to Live
 //!
 //! Topology (same as viz-3d):
 //!   TOPOLOGY=grid[:RxC]          (default grid:5x5)
@@ -89,12 +92,36 @@ struct LogEntry {
     status: String,
 }
 
+// ── Epoch timeline ────────────────────────────────────────────────────────────
+
+#[derive(Clone)]
+struct EpochSummary {
+    epoch: u64,
+    cells: Vec<CellExecRecord>,
+}
+
+#[derive(Clone)]
+struct CellExecRecord {
+    order: usize,
+    cell_short: String,
+    status: String,
+}
+
+#[derive(Clone, PartialEq)]
+enum ViewMode {
+    Live,
+    History,
+}
+
 // ── TUI app ───────────────────────────────────────────────────────────────────
 
 struct TuiApp {
     app_state: Arc<control_plane::state::AppState>,
     nodes: Vec<NodeRecord>,
     logs: Vec<LogEntry>,
+    history: Vec<EpochSummary>,
+    view_mode: ViewMode,
+    history_offset: usize,
     epoch: u64,
     table_state: TableState,
     auto_tick: bool,
@@ -165,6 +192,8 @@ impl TuiApp {
         match result {
             Ok(axum::Json(data)) => {
                 self.epoch = data.epoch;
+                let mut exec_records = Vec::new();
+                let mut order = 1usize;
                 for r in &data.results {
                     if r.skipped {
                         continue;
@@ -174,13 +203,31 @@ impl TuiApp {
                         0,
                         LogEntry {
                             epoch: self.epoch,
-                            cell_short,
+                            cell_short: cell_short.clone(),
                             status: r.status.clone(),
                         },
                     );
+                    exec_records.push(CellExecRecord {
+                        order,
+                        cell_short,
+                        status: r.status.clone(),
+                    });
+                    order += 1;
                 }
                 if self.logs.len() > 50 {
                     self.logs.truncate(50);
+                }
+                if !exec_records.is_empty() {
+                    self.history.insert(
+                        0,
+                        EpochSummary {
+                            epoch: self.epoch,
+                            cells: exec_records,
+                        },
+                    );
+                    if self.history.len() > 200 {
+                        self.history.truncate(200);
+                    }
                 }
             }
             Err(_) => {
@@ -213,7 +260,9 @@ fn draw(f: &mut Frame, app: &mut TuiApp) {
         .split(area);
 
     // Header
-    let auto_indicator = if app.auto_tick {
+    let auto_indicator = if app.view_mode == ViewMode::History {
+        format!("◄ HISTORY ep:{:04} ►", app.history.get(app.history_offset).map(|e| e.epoch).unwrap_or(0))
+    } else if app.auto_tick {
         format!("▶ AUTO  spd:{}", app.tick_speed)
     } else {
         format!("  IDLE  spd:{}", app.tick_speed)
@@ -310,44 +359,114 @@ fn draw(f: &mut Frame, app: &mut TuiApp) {
     .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
     f.render_stateful_widget(table, body[0], &mut app.table_state);
 
-    // Log panel
-    let log_lines: Vec<Line> = app
-        .logs
-        .iter()
-        .take(40)
-        .map(|e| {
-            Line::from(vec![
+    // Right panel: TICK LOG (Live) or TIMELINE (History)
+    if app.view_mode == ViewMode::History {
+        let mut timeline_lines: Vec<Line> = Vec::new();
+
+        if let Some(summary) = app.history.get(app.history_offset) {
+            timeline_lines.push(Line::from(vec![
                 Span::styled(
-                    format!("ep:{:03} ", e.epoch),
-                    Style::default().fg(Color::Yellow),
+                    format!("epoch: {:04}  ({} cells ran)", summary.epoch, summary.cells.len()),
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(e.cell_short.clone(), Style::default().fg(Color::Cyan)),
-                Span::styled(
-                    format!(" → {}", e.status),
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ])
-        })
-        .collect();
-    let log = Paragraph::new(log_lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" TICK LOG ")
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title_style(Style::default().fg(Color::Cyan)),
-    );
-    f.render_widget(log, body[1]);
+            ]));
+            timeline_lines.push(Line::from(""));
+            for rec in &summary.cells {
+                let status_color = if rec.status.contains("success") || rec.status == "ok" {
+                    Color::Green
+                } else if rec.status.contains("fail") || rec.status.contains("error") {
+                    Color::Red
+                } else {
+                    Color::DarkGray
+                };
+                timeline_lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("#{:<3} ", rec.order),
+                        Style::default().fg(Color::Cyan),
+                    ),
+                    Span::styled(rec.cell_short.clone(), Style::default().fg(Color::White)),
+                    Span::styled(
+                        format!("  → {}", rec.status),
+                        Style::default().fg(status_color),
+                    ),
+                ]));
+            }
+        } else {
+            timeline_lines.push(Line::from(Span::styled(
+                "No history yet — run a tick first.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+
+        // Mini-timeline: 10 most recent epochs
+        timeline_lines.push(Line::from(""));
+        timeline_lines.push(Line::from(Span::styled(
+            "─── recent epochs ───",
+            Style::default().fg(Color::DarkGray),
+        )));
+        for (idx, summary) in app.history.iter().take(10).enumerate() {
+            let (bullet, style) = if idx == app.history_offset {
+                ("●", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+            } else {
+                ("○", Style::default().fg(Color::DarkGray))
+            };
+            timeline_lines.push(Line::from(Span::styled(
+                format!("{} ep:{:04}", bullet, summary.epoch),
+                style,
+            )));
+        }
+
+        let timeline = Paragraph::new(timeline_lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" EPOCH TIMELINE  ◄ ► to navigate ")
+                .border_style(Style::default().fg(Color::DarkGray))
+                .title_style(Style::default().fg(Color::Cyan)),
+        );
+        f.render_widget(timeline, body[1]);
+    } else {
+        // Log panel
+        let log_lines: Vec<Line> = app
+            .logs
+            .iter()
+            .take(40)
+            .map(|e| {
+                Line::from(vec![
+                    Span::styled(
+                        format!("ep:{:03} ", e.epoch),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                    Span::styled(e.cell_short.clone(), Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        format!(" → {}", e.status),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ])
+            })
+            .collect();
+        let log = Paragraph::new(log_lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" TICK LOG ")
+                .border_style(Style::default().fg(Color::DarkGray))
+                .title_style(Style::default().fg(Color::Cyan)),
+        );
+        f.render_widget(log, body[1]);
+    }
 
     // Footer
-    let footer = Paragraph::new(
-        "  [T]/[Enter] Tick   [A] Auto   [+]/[-] Speed   [↑↓] Select   [Q]/[Esc] Quit",
-    )
-    .style(Style::default().fg(Color::DarkGray))
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray)),
-    );
+    let footer_text = if app.view_mode == ViewMode::History {
+        "  [←][→] Navigate epochs   [Space] Back to Live   [↑↓] Select cell   [Q]/[Esc] Quit"
+    } else {
+        "  [T]/[Enter] Tick   [A] Auto   [+]/[-] Speed   [↑↓] Select   [Space] History   [Q]/[Esc] Quit"
+    };
+    let footer = Paragraph::new(footer_text)
+        .style(Style::default().fg(Color::DarkGray))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
     f.render_widget(footer, outer[2]);
 }
 
@@ -412,6 +531,9 @@ async fn main() -> Result<()> {
             cell_short: "READY".to_string(),
             status: format!("{} ({} nodes)", info.description, info.node_count),
         }],
+        history: vec![],
+        view_mode: ViewMode::Live,
+        history_offset: 0,
         epoch: 0,
         table_state: TableState::default(),
         auto_tick: false,
@@ -477,6 +599,35 @@ async fn run_loop(
                     }
                     KeyCode::Char('-') => {
                         tui.tick_speed = tui.tick_speed.saturating_sub(1).max(1);
+                    }
+                    // History mode toggle
+                    KeyCode::Char(' ') | KeyCode::Char('v') => {
+                        if tui.view_mode == ViewMode::History {
+                            tui.view_mode = ViewMode::Live;
+                        } else {
+                            tui.view_mode = ViewMode::History;
+                            tui.history_offset = 0;
+                        }
+                    }
+                    // Navigate epochs
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        if tui.view_mode == ViewMode::Live {
+                            tui.view_mode = ViewMode::History;
+                            tui.history_offset = 0;
+                        }
+                        if !tui.history.is_empty() {
+                            tui.history_offset =
+                                (tui.history_offset + 1).min(tui.history.len() - 1);
+                        }
+                    }
+                    KeyCode::Right | KeyCode::Char('l') => {
+                        if tui.view_mode == ViewMode::History {
+                            if tui.history_offset == 0 {
+                                tui.view_mode = ViewMode::Live;
+                            } else {
+                                tui.history_offset = tui.history_offset.saturating_sub(1);
+                            }
+                        }
                     }
                     KeyCode::Down => {
                         let i = tui
