@@ -2,12 +2,12 @@ use azulejos_core::error::Result;
 use azulejos_core::ids::ChannelId;
 use azulejos_core::policy::Policy;
 use azulejos_core::state::StateValue;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Runtime context provided to the policy engine during rule evaluation.
 pub struct PolicyEvalContext<'a> {
     /// Current cell state snapshot (for StateWriteGuard evaluation).
-    pub current_state: &'a HashMap<String, StateValue>,
+    pub current_state: &'a BTreeMap<String, StateValue>,
     /// How many messages have already been sent on each channel this tick.
     pub messages_sent_this_tick: &'a HashMap<ChannelId, u32>,
 }
