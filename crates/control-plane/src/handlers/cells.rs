@@ -6,6 +6,7 @@ use axum::{
 };
 use azulejos_core::cell::{Cell, CellStatus, CellSummary, CreateCellRequest};
 use azulejos_core::ids::{CellId, ContentDigest, TraceId, TransitionId};
+use azulejos_core::policy::{Policy, PolicySpec};
 use azulejos_core::receipt::Receipt;
 use azulejos_core::state::StatePatch;
 use azulejos_core::transition::{ExecutionContext, InvocationPayload, TransitionInput, TransitionStatus};
@@ -287,7 +288,95 @@ pub async fn invoke_cell(
     })))
 }
 
+/// `POST /cells/:id/suspend`
+///
+/// Admin endpoint: suspend a cell (transitions to Suspended).
+/// Returns 409 if already Terminated.
+pub async fn suspend_cell(
+    State(state): State<Arc<AppState>>,
+    Path(id_str): Path<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let cell_id = parse_cell_id(&id_str)?;
+    let cell = state.cell_registry.get(&cell_id).await.map_err(ApiError::from)?;
+    if matches!(cell.status, CellStatus::Terminated) {
+        return Err(ApiError::conflict("cannot suspend a Terminated cell"));
+    }
+    state.cell_registry.update_status(&cell_id, CellStatus::Suspended).await.map_err(ApiError::from)?;
+    Ok((StatusCode::OK, Json(json!({ "cell_id": id_str, "status": "Suspended" }))))
+}
+
+/// `POST /cells/:id/restart`
+///
+/// Admin endpoint: restart a Suspended or Failed cell (transitions to Idle).
+/// Returns 409 if Terminated or Running.
+pub async fn restart_cell(
+    State(state): State<Arc<AppState>>,
+    Path(id_str): Path<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let cell_id = parse_cell_id(&id_str)?;
+    let cell = state.cell_registry.get(&cell_id).await.map_err(ApiError::from)?;
+    match cell.status {
+        CellStatus::Terminated => return Err(ApiError::conflict("cannot restart a Terminated cell")),
+        CellStatus::Running => return Err(ApiError::conflict("cell is Running — wait for it to become Idle")),
+        _ => {}
+    }
+    state.cell_registry.update_status(&cell_id, CellStatus::Idle).await.map_err(ApiError::from)?;
+    Ok((StatusCode::OK, Json(json!({ "cell_id": id_str, "status": "Idle" }))))
+}
+
+/// `POST /cells/:id/terminate`
+///
+/// Admin endpoint: terminate a cell (terminal state — irreversible).
+pub async fn terminate_cell(
+    State(state): State<Arc<AppState>>,
+    Path(id_str): Path<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let cell_id = parse_cell_id(&id_str)?;
+    // Verify cell exists
+    state.cell_registry.get(&cell_id).await.map_err(ApiError::from)?;
+    state.cell_registry.update_status(&cell_id, CellStatus::Terminated).await.map_err(ApiError::from)?;
+    Ok((StatusCode::OK, Json(json!({ "cell_id": id_str, "status": "Terminated" }))))
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// `GET /cells/:id/policy`
+///
+/// Returns the current policy for a cell.
+pub async fn get_cell_policy(
+    State(state): State<Arc<AppState>>,
+    Path(id_str): Path<String>,
+) -> Result<Json<Policy>, ApiError> {
+    let cell_id = parse_cell_id(&id_str)?;
+    let cell = state.cell_registry.get(&cell_id).await.map_err(ApiError::from)?;
+    Ok(Json(cell.policy))
+}
+
+/// `PUT /cells/:id/policy`
+///
+/// Replace a cell's policy with a new one derived from the provided `PolicySpec`.
+/// Computes a new content-addressed digest. Old audit receipts remain valid
+/// (they reference the old policy_digest, which is still verifiable).
+pub async fn update_cell_policy(
+    State(state): State<Arc<AppState>>,
+    Path(id_str): Path<String>,
+    Json(spec): Json<PolicySpec>,
+) -> Result<Json<Policy>, ApiError> {
+    let cell_id = parse_cell_id(&id_str)?;
+    // Verify cell exists
+    state.cell_registry.get(&cell_id).await.map_err(ApiError::from)?;
+
+    let new_policy = Policy::new(spec)
+        .map_err(|e| ApiError::bad_request(format!("invalid policy spec: {e}")))?;
+
+    state
+        .cell_registry
+        .update_policy(&cell_id, new_policy.clone())
+        .await
+        .map_err(ApiError::from)?;
+
+    Ok(Json(new_policy))
+}
 
 fn parse_cell_id(s: &str) -> Result<CellId, ApiError> {
     let uuid = uuid::Uuid::parse_str(s)
