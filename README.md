@@ -35,6 +35,7 @@ Current focus:
 | [docs/guide-state.md](docs/guide-state.md) | `StateValue`, `PatchOp` semantics, digest verification, receipt walkthrough |
 | [docs/api-reference.md](docs/api-reference.md) | Complete HTTP API reference — all endpoints, schemas, status codes, curl examples |
 | [docs/architecture.md](docs/architecture.md) | Architecture whitepaper — concepts, execution model, trust model |
+| [docs/roadmap.md](docs/roadmap.md) | Strategic roadmap — phases, priorities, design principles, success criteria |
 
 ---
 
@@ -60,7 +61,7 @@ The first implementation should prove a small number of important ideas.
 - support concurrent execution
 - support both stateless and stateful cells
 - support async execution first
-- keep the model compatible with future tick/epoch execution
+- support tick/epoch execution
 - make architecture easy to inspect and reason about
 
 ---
@@ -185,14 +186,13 @@ The first implementation should use **async/reactive execution**:
 - it proposes a transition
 - the runtime validates and commits the result
 
-### Future execution mode
-A later implementation may add **tick/epoch mode**:
+### Tick / epoch execution mode
 
-- collect inputs for tick `T`
-- run eligible cells against snapshot `T`
-- commit transitions into tick `T+1`
+Both execution modes are implemented:
 
-This is intentionally not required for the first cut.
+**Async/reactive** — a cell is triggered by a message or direct invocation, runs against current state, and the runtime validates and commits the result.
+
+**Tick/epoch** (`POST /tick`) — advances a global epoch counter and executes all Idle cells in topological order (sources before sinks). Each cell receives a `TickPayload { epoch }` so WASM modules can distinguish tick-triggered transitions from direct invocations. The tick is serialized (only one epoch executes at a time) and returns per-cell results including transition IDs and skip reasons.
 
 ---
 
@@ -297,10 +297,12 @@ If the implementation is monorepo-style, keep component boundaries visible even 
 - structured execution records
 - early receipt format draft
 
-### Milestone 8 — Experimental tick mode
-- small proof-of-concept epoch execution
-- deterministic next-tick visibility
-- compare with async mode
+### Milestone 8 — Tick / epoch mode ✓
+- global epoch counter with atomic increment
+- topological execution order (sources before sinks)
+- per-cell tick payload; WASM modules can distinguish tick vs invocation
+- serialized execution (423 Locked on concurrent tick)
+- full pipeline: mailbox drain → execute → state commit → message routing → receipt
 
 ---
 
