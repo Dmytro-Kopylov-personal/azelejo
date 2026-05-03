@@ -31,4 +31,10 @@ pub struct AppState {
     pub tick_lock: Arc<Mutex<()>>,
     /// In-memory store for point-in-time runtime snapshots.
     pub snapshot_store: Arc<dyn SnapshotStore>,
+    /// Ring buffer of recent tick epoch records.
+    pub tick_history: Arc<tokio::sync::Mutex<crate::tick_history::TickHistory>>,
+    /// Active failure scenarios for injection during tick execution.
+    pub scenario_store: Arc<dyn crate::scenario_store::ScenarioStore>,
+    /// Registered invariants for assertion checking.
+    pub invariant_store: Arc<dyn crate::invariant_store::InvariantStore>,
 }

@@ -8,6 +8,7 @@ pub mod graph;
 pub mod receipt;
 pub mod snapshot;
 pub mod error;
+pub mod simulation;
 
 pub use ids::*;
 pub use cell::*;
@@ -19,3 +20,4 @@ pub use graph::*;
 pub use receipt::*;
 pub use snapshot::*;
 pub use error::*;
+pub use simulation::*;
