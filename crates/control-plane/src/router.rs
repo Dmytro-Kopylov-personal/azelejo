@@ -4,7 +4,7 @@ use axum::{
 };
 use std::sync::Arc;
 
-use crate::handlers::{audit, cells, graph, messages, modules, replay, simulate, snapshot, supervisor, tick};
+use crate::handlers::{audit, cells, diff_run, graph, invariants, messages, modules, replay, scenarios, simulate, snapshot, supervisor, tick};
 use crate::state::AppState;
 
 /// Build the axum router with all API routes wired to real handlers.
@@ -55,6 +55,15 @@ pub fn build(state: Arc<AppState>) -> Router {
         .route("/snapshots", get(snapshot::list_snapshots).post(snapshot::take_snapshot))
         .route("/snapshots/:id", get(snapshot::get_snapshot))
         .route("/snapshots/:id/restore", post(snapshot::restore_snapshot))
+        // Failure scenarios (Phase III)
+        .route("/scenarios", get(scenarios::list_scenarios).post(scenarios::create_scenario))
+        .route("/scenarios/:id", get(scenarios::get_scenario).delete(scenarios::delete_scenario))
+        // Invariants (Phase III §5)
+        .route("/invariants", get(invariants::list_invariants).post(invariants::create_invariant))
+        .route("/invariants/:id", get(invariants::get_invariant).delete(invariants::delete_invariant))
+        .route("/invariants/:id/check", post(invariants::check_invariant))
+        // Diff-run (Phase III q4)
+        .route("/diff-run", post(diff_run::diff_run))
         // Stub routes for future milestones
         .route("/cells/:id/state", get(not_implemented))
         .route("/cells/:id/state/history", get(not_implemented))
