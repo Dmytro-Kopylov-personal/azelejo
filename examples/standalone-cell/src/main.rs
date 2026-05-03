@@ -105,6 +105,9 @@ fn build_stack() -> Result<Arc<AppState>> {
         epoch: Default::default(),
         tick_lock: Default::default(),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
+        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
+        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     }))
 }
 

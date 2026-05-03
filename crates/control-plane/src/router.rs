@@ -46,6 +46,7 @@ pub fn build(state: Arc<AppState>) -> Router {
         .route("/traces/:trace_id", get(audit::get_trace))
         // Tick mode (M8)
         .route("/tick", post(tick::advance_tick))
+        .route("/tick-history", get(tick::get_tick_history))
         // Replay
         .route("/replay", post(replay::replay))
         // Policy simulation (Phase II §6.3)

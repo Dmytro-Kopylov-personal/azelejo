@@ -486,5 +486,33 @@ pub(crate) async fn run_tick_inner(
         });
     }
 
+    // Write epoch record to tick history.
+    {
+        let cell_results = results.iter().map(|r| azulejos_core::simulation::CellEpochResult {
+            cell_id: r.cell_id.clone(),
+            skipped: r.skipped,
+            failed: r.status == "Failed",
+        }).collect();
+        let record = azulejos_core::simulation::TickEpochRecord {
+            epoch,
+            cell_results,
+            dropped_messages: vec![],  // Phase III q3 will fill this in
+        };
+        state.tick_history.lock().await.push(record);
+    }
+
     Ok(TickResponse { epoch, results })
+}
+
+/// `GET /tick-history?limit=N`
+pub async fn get_tick_history(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<Vec<azulejos_core::simulation::TickEpochRecord>>, ApiError> {
+    let limit = params.get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50)
+        .min(500);
+    let history = state.tick_history.lock().await;
+    Ok(Json(history.latest(limit).into_iter().cloned().collect()))
 }
