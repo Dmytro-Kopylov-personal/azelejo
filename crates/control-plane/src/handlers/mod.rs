@@ -7,10 +7,13 @@ use serde_json::json;
 
 pub mod audit;
 pub mod cells;
+pub mod diff_run;
 pub mod graph;
+pub mod invariants;
 pub mod messages;
 pub mod modules;
 pub mod replay;
+pub mod scenarios;
 pub mod simulate;
 pub mod snapshot;
 pub mod supervisor;

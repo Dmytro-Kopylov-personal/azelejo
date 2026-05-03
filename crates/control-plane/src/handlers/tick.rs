@@ -76,6 +76,11 @@ pub(crate) async fn run_tick_inner(
     // Atomically increment epoch — this is the epoch we are now executing.
     let epoch = state.epoch.fetch_add(1, Ordering::SeqCst) + 1;
 
+    // Snapshot active scenarios for this tick (deterministic — no mid-tick mutations).
+    let active_scenarios = state.scenario_store.all_active();
+    // Collect dropped messages during this tick for the history record.
+    let mut dropped_this_tick: Vec<azulejos_core::simulation::DroppedMessage> = Vec::new();
+
     // Get all cells in topological order.
     let ordered_cell_ids = state
         .graph
@@ -101,6 +106,28 @@ pub(crate) async fn run_tick_inner(
     let mut results = Vec::with_capacity(cell_ids.len());
     let tick_payload = TickPayload { epoch };
 
+    // Apply MailboxFlood scenarios: inject synthetic messages into target mailboxes.
+    for scen in &active_scenarios {
+        if let azulejos_core::simulation::FailureScenario::MailboxFlood { cell_id, channel_id, count } = &scen.scenario {
+            for _ in 0..*count {
+                let synthetic = azulejos_core::message::Message {
+                    id: azulejos_core::ids::MessageId(uuid::Uuid::new_v4()),
+                    channel_id: channel_id.clone(),
+                    from: cell_id.clone(),
+                    to: cell_id.clone(),
+                    payload: vec![],
+                    headers: std::collections::BTreeMap::new(),
+                    trace_id: TraceId(uuid::Uuid::new_v4()),
+                    parent_transition_id: None,
+                    timestamp: chrono::Utc::now(),
+                };
+                // Best-effort: ignore delivery errors (mailbox may already be full).
+                let _ = state.messaging.publish(synthetic).await;
+            }
+            state.scenario_store.remove_mailbox_floods(cell_id);
+        }
+    }
+
     for cell_id in cell_ids {
         // Attempt to claim the cell as Running. If it is not Idle, skip it.
         if state
@@ -114,6 +141,22 @@ pub(crate) async fn run_tick_inner(
                 transition_id: None,
                 status: "Skipped".into(),
                 skipped: true,
+            });
+            continue;
+        }
+
+        // Check CellFault scenarios for this cell.
+        let fault_scenario = active_scenarios.iter().find(|s| {
+            matches!(&s.scenario, azulejos_core::simulation::FailureScenario::CellFault { cell_id: cid, .. } if cid == &cell_id)
+        });
+        if let Some(fault) = fault_scenario {
+            state.scenario_store.decrement_cell_fault(fault.id);
+            let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+            results.push(CellTickResult {
+                cell_id: cell_id.0.to_string(),
+                transition_id: None,
+                status: "Failed".to_string(),
+                skipped: false,
             });
             continue;
         }
@@ -156,7 +199,7 @@ pub(crate) async fn run_tick_inner(
             }
         };
 
-        let transition_input = TransitionInput {
+        let mut transition_input = TransitionInput {
             cell_id: cell_id.clone(),
             state_revision_expected: expected_revision,
             state: current_state,
@@ -170,6 +213,19 @@ pub(crate) async fn run_tick_inner(
                 triggered_at: Utc::now(),
             },
         };
+
+        // Apply FuelReduction scenario if active for this cell.
+        let fuel_factor = active_scenarios.iter()
+            .filter_map(|s| {
+                if let azulejos_core::simulation::FailureScenario::FuelReduction { cell_id: cid, factor } = &s.scenario {
+                    if cid == &cell_id { Some(*factor) } else { None }
+                } else { None }
+            })
+            .next();
+        if let Some(factor) = fuel_factor {
+            transition_input.policy.fuel_limit =
+                ((transition_input.policy.fuel_limit as f64) * factor).max(1.0) as u64;
+        }
 
         let exec_result = state.runtime.execute(transition_input, &wasm_bytes).await;
 
@@ -405,6 +461,30 @@ pub(crate) async fn run_tick_inner(
             // Increment per-channel counter after passing the rate limit check.
             *messages_this_tick.entry(msg.channel_id.clone()).or_insert(0) += 1;
 
+            // Check MessageDrop scenarios before delivery.
+            let drop_message = active_scenarios.iter().any(|s| {
+                if let azulejos_core::simulation::FailureScenario::MessageDrop { cell_id: cid, channel_id: ch } = &s.scenario {
+                    let cell_matches = cid.as_ref().map_or(true, |c| c == &msg.from);
+                    let chan_matches = ch.as_ref().map_or(true, |c| c == &msg.channel_id);
+                    cell_matches && chan_matches
+                } else { false }
+            });
+            if drop_message {
+                dropped_this_tick.push(azulejos_core::simulation::DroppedMessage {
+                    cell_id: msg.from.clone(),
+                    channel_id: msg.channel_id.clone(),
+                    // DropReason has no PolicyRejection; PolicyDenied is the closest scenario-drop reason.
+                    reason: DropReason::PolicyDenied,
+                });
+                message_outcomes.push(MessageOutcome {
+                    message_id: msg.id.clone(),
+                    to: msg.to.clone(),
+                    channel_id: msg.channel_id.clone(),
+                    status: MessageDeliveryStatus::Dropped(DropReason::PolicyDenied),
+                });
+                continue;
+            }
+
             match state.messaging.publish(msg.clone()).await {
                 Ok(outcome) => message_outcomes.push(outcome),
                 Err(e) => {
@@ -496,7 +576,7 @@ pub(crate) async fn run_tick_inner(
         let record = azulejos_core::simulation::TickEpochRecord {
             epoch,
             cell_results,
-            dropped_messages: vec![],  // Phase III q3 will fill this in
+            dropped_messages: dropped_this_tick,
         };
         state.tick_history.lock().await.push(record);
     }
