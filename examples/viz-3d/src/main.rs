@@ -1237,10 +1237,12 @@ function updateLabels() {
     const y = (tempV.y*-.5+.5)*innerHeight;
     n.label_el.style.left = (x-24)+'px';
     n.label_el.style.top  = (y+22)+'px';
-    n.label_el.textContent = `${n.name||n.label}\n${n.role} · ${n.status||'Idle'}`;
-    // Left border = role color (identity), right border = status color (health)
+    // Flash "Running" while tickAnim is fresh (node just executed);
+    // real backend status is polled every 1500ms but cells are idle by then
+    const displayStatus = (n.tickAnim > 0.15) ? 'Running' : (n.status||'Idle');
+    n.label_el.textContent = `${n.name||n.label}\n${n.role} · ${displayStatus}`;
     const statusColors = { Idle:'#7bf', Running:'#4f4', Suspended:'#fa0', Failed:'#f44', Terminated:'#888' };
-    const sc = statusColors[n.status||'Idle'] || '#7bf';
+    const sc = statusColors[displayStatus] || '#7bf';
     n.label_el.style.borderLeft  = `3px solid ${n.roleAccent||'#7bf'}`;
     n.label_el.style.borderRight = `3px solid ${sc}`;
   }
@@ -1264,7 +1266,7 @@ function animate() {
     if (n.tickAnim > .01) {
       const s = 1+n.tickAnim*.55;
       n.mesh.scale.setScalar(s); n.wire.scale.setScalar(s+.05);
-      n.tickAnim *= .82;
+      n.tickAnim *= .88;  // slower decay → "Running" label visible ~600ms
     } else {
       n.tickAnim = 0; n.mesh.scale.setScalar(1); n.wire.scale.setScalar(1);
     }
