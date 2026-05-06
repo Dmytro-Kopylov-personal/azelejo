@@ -146,14 +146,17 @@ async fn create_cell(
     app: &Arc<control_plane::state::AppState>,
     module_id: &azulejos_core::ids::ModuleId,
     role: azulejos_core::graph::NodeRole,
+    name: &str,
 ) -> anyhow::Result<azulejos_core::ids::CellId> {
     let policy = azulejos_core::Policy::default_for_role(&role)
         .map_err(|e| anyhow::anyhow!("policy for role: {e}"))?;
+    let mut initial_state = std::collections::BTreeMap::new();
+    initial_state.insert("name".to_string(), azulejos_core::state::StateValue::Text(name.to_string()));
     let req = azulejos_core::cell::CreateCellRequest {
         module_id: module_id.clone(),
         policy,
         role,
-        initial_state: None,
+        initial_state: Some(initial_state),
     };
     let (_, Json(j)) = control_plane::handlers::cells::create_cell(
         State(Arc::clone(app)),
@@ -263,7 +266,8 @@ async fn build_grid(
         let mut row = Vec::new();
         for c in 0..cols {
             let (mid, role) = pick(&types, &ids, r + c);
-            row.push(create_cell(&app, &mid, role).await?);
+            let name = format!("{}-{r}-{c}", format!("{:?}", role).to_lowercase());
+            row.push(create_cell(&app, &mid, role, &name).await?);
         }
         grid.push(row);
     }
@@ -295,7 +299,8 @@ async fn build_ring(
     let mut cells = Vec::new();
     for i in 0..n {
         let (mid, role) = pick(&types, &ids, i);
-        cells.push(create_cell(&app, &mid, role).await?);
+        let name = format!("{}-{i}", format!("{:?}", role).to_lowercase());
+        cells.push(create_cell(&app, &mid, role, &name).await?);
     }
     for i in 0..n {
         add_edge(&app, cells[i].clone(), cells[(i + 1) % n].clone()).await?;
@@ -315,12 +320,13 @@ async fn build_star(
 ) -> anyhow::Result<TopologyInfo> {
     let ids = prepare_types(&app, &types).await?;
     let (hub_mid, hub_role) = pick(&types, &ids, 0);
-    let hub = create_cell(&app, &hub_mid, hub_role).await?;
+    let hub = create_cell(&app, &hub_mid, hub_role, "hub").await?;
     let mut edge_count = 0;
     for i in 0..spokes {
         // Spokes use type index 1 (wraps to 0 if only one type).
         let (mid, role) = pick(&types, &ids, 1 + i % types.len().max(1));
-        let spoke = create_cell(&app, &mid, role).await?;
+        let name = format!("spoke-{i}");
+        let spoke = create_cell(&app, &mid, role, &name).await?;
         add_edge(&app, hub.clone(), spoke).await?;
         edge_count += 1;
     }
@@ -341,7 +347,8 @@ async fn build_chain(
     let mut cells = Vec::new();
     for i in 0..n {
         let (mid, role) = pick(&types, &ids, i);
-        cells.push(create_cell(&app, &mid, role).await?);
+        let name = format!("{}-{i}", format!("{:?}", role).to_lowercase());
+        cells.push(create_cell(&app, &mid, role, &name).await?);
     }
     for i in 0..n.saturating_sub(1) {
         add_edge(&app, cells[i].clone(), cells[i + 1].clone()).await?;
@@ -373,7 +380,10 @@ async fn build_pipeline(
         } else {
             azulejos_core::graph::NodeRole::Worker
         };
-        cells.push(create_cell(&app, &mid, role).await?);
+        let name = if i == 0 { "sensor".to_string() }
+            else if i == n - 1 { "actuator".to_string() }
+            else { format!("worker-{i}") };
+        cells.push(create_cell(&app, &mid, role, &name).await?);
     }
     for i in 0..n.saturating_sub(1) {
         add_edge(&app, cells[i].clone(), cells[i + 1].clone()).await?;
@@ -397,12 +407,12 @@ async fn build_watchdog(
     let ids = prepare_types(&app, &types).await?;
 
     let (sup_mid, _) = pick(&types, &ids, 0);
-    let supervisor = create_cell(&app, &sup_mid, azulejos_core::graph::NodeRole::Supervisor).await?;
+    let supervisor = create_cell(&app, &sup_mid, azulejos_core::graph::NodeRole::Supervisor, "supervisor").await?;
 
     let mut workers = Vec::new();
     for i in 0..n {
         let (mid, _) = pick(&types, &ids, 1 + i);
-        workers.push(create_cell(&app, &mid, azulejos_core::graph::NodeRole::Worker).await?);
+        workers.push(create_cell(&app, &mid, azulejos_core::graph::NodeRole::Worker, &format!("worker-{i}")).await?);
     }
 
     let mut edge_count = 0;
@@ -431,21 +441,21 @@ async fn build_assembly_line(
     let stages = stages.max(1);
     let ids = prepare_types(&app, &types).await?;
 
-    let sensor = create_cell(&app, &pick(&types, &ids, 0).0, azulejos_core::graph::NodeRole::Sensor).await?;
+    let sensor = create_cell(&app, &pick(&types, &ids, 0).0, azulejos_core::graph::NodeRole::Sensor, "sensor").await?;
 
     let mut chain = vec![sensor.clone()];
     for i in 0..stages {
         let mid = pick(&types, &ids, i + 1).0;
-        chain.push(create_cell(&app, &mid, azulejos_core::graph::NodeRole::Worker).await?);
+        chain.push(create_cell(&app, &mid, azulejos_core::graph::NodeRole::Worker, &format!("stage-{i}")).await?);
     }
     let actuator_mid = pick(&types, &ids, stages + 1).0;
-    let actuator = create_cell(&app, &actuator_mid, azulejos_core::graph::NodeRole::Actuator).await?;
+    let actuator = create_cell(&app, &actuator_mid, azulejos_core::graph::NodeRole::Actuator, "actuator").await?;
     chain.push(actuator);
 
     // Index of the middle worker in `chain` (chain[0] = Sensor, chain[1..=stages] = Workers)
     let mid_idx = 1 + stages / 2;
     let sup_mid = pick(&types, &ids, 0).0;
-    let supervisor = create_cell(&app, &sup_mid, azulejos_core::graph::NodeRole::Supervisor).await?;
+    let supervisor = create_cell(&app, &sup_mid, azulejos_core::graph::NodeRole::Supervisor, "supervisor").await?;
 
     let mut edge_count = 0;
     for i in 0..chain.len() - 1 {
