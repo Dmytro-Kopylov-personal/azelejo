@@ -463,12 +463,12 @@ static UI_HTML: &str = r##"<!DOCTYPE html>
     padding:4px 10px; font-family:inherit; font-size:11px; width:150px; outline:none;
     letter-spacing:1px;
   }
-  #search-input::placeholder { color:#334; }
+  #search-input::placeholder { color:#668; }
   #search-input:focus { border-color:#0ff; box-shadow:0 0 6px rgba(0,255,255,.25); }
   #epoch-display { font-size:26px; font-weight:bold; letter-spacing:4px;
     color:#ff0; text-shadow:0 0 20px #ff0,0 0 40px #ff0; margin-left:auto; }
   #epoch-label { font-size:10px; color:#888; letter-spacing:3px; }
-  #node-count { font-size:11px; color:#444; letter-spacing:2px; margin-left:12px; }
+  #node-count { font-size:12px; color:#888; letter-spacing:2px; margin-left:12px; }
 
   #timeline-strip {
     position:fixed; bottom:62px; left:0; right:0; z-index:10;
@@ -482,7 +482,7 @@ static UI_HTML: &str = r##"<!DOCTYPE html>
     display:inline-flex; align-items:center;
     border:1px solid rgba(0,255,255,.2); padding:2px 7px;
     font-size:9px; letter-spacing:1px; cursor:pointer;
-    transition:all .2s; color:#0aa; background:rgba(0,255,255,.04);
+    transition:all .2s; color:#0cc; background:rgba(0,255,255,.06);
     flex-shrink:0;
   }
   .epoch-chip:hover { border-color:#0ff; color:#0ff; background:rgba(0,255,255,.12); }
@@ -496,41 +496,41 @@ static UI_HTML: &str = r##"<!DOCTYPE html>
   }
   #log-title { font-size:10px; color:#0ff; letter-spacing:3px; margin-bottom:8px;
     text-shadow:0 0 8px #0ff; }
-  #log-entries { font-size:10px; line-height:1.6; color:#0a0; overflow:hidden; }
+  #log-entries { font-size:11px; line-height:1.7; color:#0d0; overflow:hidden; }
   .log-entry { border-bottom:1px solid rgba(0,255,0,.1); padding:3px 0;
     animation:fadeIn .3s ease; }
   .log-epoch { color:#ff0; }
   .log-cell  { color:#0ff; }
-  .log-role  { color:#88f; }
-  .log-digest { color:#0a0; font-size:9px; }
+  .log-role  { color:#aaf; }
+  .log-digest { color:#0c0; font-size:10px; }
   @keyframes fadeIn { from{opacity:0;transform:translateY(-4px)} to{opacity:1} }
 
   #layout-badge {
     position:fixed; left:20px; bottom:70px; z-index:10; pointer-events:none;
-    font-size:9px; color:#333; letter-spacing:2px;
+    font-size:10px; color:#666; letter-spacing:2px;
   }
 
   /* Stats panel replaces old #color-legend */
   #stats-panel {
     position:fixed; left:20px; top:50%; transform:translateY(-50%);
-    z-index:10; pointer-events:none; font-size:10px; color:#333;
-    letter-spacing:1px; min-width:120px;
+    z-index:10; pointer-events:none; font-size:11px; color:#aaa;
+    letter-spacing:1px; min-width:140px;
   }
-  #stats-topology { color:#0ff; font-size:9px; margin-bottom:8px; }
-  #stats-counts   { color:#557; font-size:10px; line-height:1.8; }
-  #stats-roles    { color:#447; font-size:9px; line-height:1.8; margin-top:4px; }
-  #stats-tick     { color:#0a0; font-size:9px; line-height:1.8; }
-  .legend-item { display:flex; align-items:center; gap:7px; margin:4px 0; font-size:10px; color:#555; }
+  #stats-topology { color:#0ff; font-size:11px; margin-bottom:8px; font-weight:bold; }
+  #stats-counts   { color:#adf; font-size:11px; line-height:2.0; }
+  #stats-roles    { color:#9bf; font-size:11px; line-height:2.0; margin-top:4px; }
+  #stats-tick     { color:#0d0; font-size:11px; line-height:2.0; }
+  .legend-item { display:flex; align-items:center; gap:7px; margin:4px 0; font-size:11px; color:#aaa; }
   .legend-dot  { width:9px; height:9px; border-radius:50%; flex-shrink:0; }
 
   /* Epoch tooltip */
   #tooltip-chip {
     position:fixed; z-index:30; pointer-events:none;
     background:rgba(0,0,0,.92); border:1px solid rgba(0,255,255,.3);
-    padding:6px 10px; font-size:9px; color:#0ff; letter-spacing:1px;
+    padding:8px 12px; font-size:11px; color:#0ff; letter-spacing:1px;
     max-width:220px; line-height:1.7; display:none;
   }
-  .tooltip-row { color:#0a8; }
+  .tooltip-row { color:#0d0; font-size:11px; }
 </style>
 </head>
 <body>
@@ -584,9 +584,9 @@ static UI_HTML: &str = r##"<!DOCTYPE html>
   <div id="stats-topology"></div>
   <div id="stats-counts"></div>
   <div id="stats-roles"></div>
-  <div style="font-size:9px;color:#333;margin:10px 0 4px;letter-spacing:2px">LAST TICK</div>
+  <div style="font-size:10px;color:#888;margin:10px 0 4px;letter-spacing:2px">LAST TICK</div>
   <div id="stats-tick"></div>
-  <div style="font-size:9px;color:#333;margin:10px 0 4px;letter-spacing:2px">ROLE LEGEND</div>
+  <div style="font-size:10px;color:#888;margin:10px 0 4px;letter-spacing:2px">ROLE LEGEND</div>
   <div id="stats-legend">
     <div class="legend-item"><div class="legend-dot" style="background:#1a44ff;box-shadow:0 0 5px #1a44ff"></div>Worker</div>
     <div class="legend-item"><div class="legend-dot" style="background:#ff8800;box-shadow:0 0 5px #f80"></div>Gateway</div>
@@ -717,7 +717,7 @@ function getOrCreateNode(id, label, role, name) {
   scene.add(mesh); scene.add(wire); scene.add(ring);
 
   const el = document.createElement('div');
-  el.style.cssText = 'position:fixed;pointer-events:none;z-index:5;font-family:"Courier New",monospace;font-size:9px;color:rgba(0,255,255,.7);text-shadow:0 0 5px #0ff;text-align:center;white-space:pre;line-height:1.3;';
+  el.style.cssText = 'position:fixed;pointer-events:none;z-index:5;font-family:"Courier New",monospace;font-size:11px;color:#0ff;text-shadow:0 0 6px #0ff;text-align:center;white-space:pre;line-height:1.4;';
   document.body.appendChild(el);
 
   const nd = {
@@ -1341,7 +1341,7 @@ function showInspector(nd) {
     `<div style="margin-bottom:2px"><span style="color:#555">STATUS</span> <span style="color:#ff0">${nd.status||'?'}</span></div>` +
     `<div style="margin-bottom:2px"><span style="color:#555">MAILBOX</span> <span style="color:#0ff">${nd.mailbox_len||0}</span></div>` +
     ordInfo +
-    `<div style="color:#555;font-size:9px;letter-spacing:2px;margin:6px 0 4px">STATE</div>` +
+    `<div style="color:#888;font-size:10px;letter-spacing:2px;margin:6px 0 4px">STATE</div>` +
     stateRows;
 }
 
@@ -1374,7 +1374,7 @@ function renderTimelineStrip() {
   const visible   = timelineData.slice(-MAX_CHIPS);
   const overflow  = total - visible.length;
   let html = '';
-  if (overflow > 0) html += `<span style="font-size:9px;color:#444;flex-shrink:0">+${overflow} older</span>`;
+  if (overflow > 0) html += `<span style="font-size:10px;color:#888;flex-shrink:0">+${overflow} older</span>`;
   for (const entry of visible) {
     const ep = String(entry.epoch).padStart(3,'0');
     html +=
