@@ -431,7 +431,6 @@ static UI_HTML: &str = r##"<!DOCTYPE html>
   }
   #ascii-title {
     font-size:10px; line-height:1.25; color:#0ff;
-    text-shadow:0 0 10px #0ff,0 0 20px #0ff;
     white-space:pre; letter-spacing:1px;
   }
 
@@ -443,14 +442,14 @@ static UI_HTML: &str = r##"<!DOCTYPE html>
   }
   #controls { display:flex; align-items:center; gap:10px; pointer-events:all; flex-wrap:wrap; }
   .btn {
-    background:transparent; border:1px solid #0ff; color:#0ff;
+    background:transparent; border:1px solid #0ff; color:#fff;
     padding:5px 14px; cursor:pointer; font-family:inherit; font-size:12px;
     text-transform:uppercase; letter-spacing:2px; transition:all .2s;
-    text-shadow:0 0 8px #0ff; box-shadow:0 0 8px rgba(0,255,255,.2);
+    box-shadow:0 0 8px rgba(0,255,255,.2);
   }
   .btn:hover { background:rgba(0,255,255,.15); box-shadow:0 0 16px rgba(0,255,255,.5); }
   .btn.active { background:rgba(0,255,255,.2); border-color:#ff0; color:#ff0;
-    text-shadow:0 0 8px #ff0; box-shadow:0 0 12px rgba(255,255,0,.4); }
+    box-shadow:0 0 12px rgba(255,255,0,.4); }
   #speed-slider {
     -webkit-appearance:none; width:90px; height:2px; background:#0ff; outline:none;
   }
@@ -459,14 +458,14 @@ static UI_HTML: &str = r##"<!DOCTYPE html>
     border-radius:50%; background:#0ff; cursor:pointer; box-shadow:0 0 6px #0ff;
   }
   #search-input {
-    background:transparent; border:1px solid rgba(0,255,255,.3); color:#0ff;
+    background:rgba(0,0,0,.7); border:1px solid rgba(0,255,255,.4); color:#fff;
     padding:4px 10px; font-family:inherit; font-size:11px; width:150px; outline:none;
     letter-spacing:1px;
   }
-  #search-input::placeholder { color:#668; }
+  #search-input::placeholder { color:#777; }
   #search-input:focus { border-color:#0ff; box-shadow:0 0 6px rgba(0,255,255,.25); }
   #epoch-display { font-size:26px; font-weight:bold; letter-spacing:4px;
-    color:#ff0; text-shadow:0 0 20px #ff0,0 0 40px #ff0; margin-left:auto; }
+    color:#ff0; margin-left:auto; }
   #epoch-label { font-size:10px; color:#888; letter-spacing:3px; }
   #node-count { font-size:12px; color:#888; letter-spacing:2px; margin-left:12px; }
 
@@ -490,19 +489,18 @@ static UI_HTML: &str = r##"<!DOCTYPE html>
     box-shadow:0 0 8px rgba(255,255,0,.35); }
 
   #log-panel {
-    position:fixed; right:0; top:90px; bottom:70px; width:270px; z-index:10;
-    background:rgba(0,0,0,.75); border-left:1px solid rgba(0,255,255,.2);
-    padding:10px; overflow:hidden; pointer-events:none;
+    position:fixed; right:0; top:90px; bottom:70px; width:280px; z-index:10;
+    background:rgba(0,0,0,.92); border-left:1px solid rgba(0,255,255,.25);
+    padding:12px; overflow:hidden; pointer-events:none;
   }
-  #log-title { font-size:10px; color:#0ff; letter-spacing:3px; margin-bottom:8px;
-    text-shadow:0 0 8px #0ff; }
-  #log-entries { font-size:11px; line-height:1.7; color:#0d0; overflow:hidden; }
-  .log-entry { border-bottom:1px solid rgba(0,255,0,.1); padding:3px 0;
+  #log-title { font-size:11px; color:#0ff; letter-spacing:3px; margin-bottom:8px; }
+  #log-entries { font-size:11px; line-height:1.8; color:#cfc; overflow:hidden; }
+  .log-entry { border-bottom:1px solid rgba(255,255,255,.07); padding:4px 0;
     animation:fadeIn .3s ease; }
-  .log-epoch { color:#ff0; }
+  .log-epoch { color:#ff0; font-weight:bold; }
   .log-cell  { color:#0ff; }
-  .log-role  { color:#aaf; }
-  .log-digest { color:#0c0; font-size:10px; }
+  .log-role  { color:#c8c8ff; }
+  .log-digest { color:#9d9; font-size:10px; }
   @keyframes fadeIn { from{opacity:0;transform:translateY(-4px)} to{opacity:1} }
 
   #layout-badge {
@@ -512,25 +510,27 @@ static UI_HTML: &str = r##"<!DOCTYPE html>
 
   /* Stats panel replaces old #color-legend */
   #stats-panel {
-    position:fixed; left:20px; top:50%; transform:translateY(-50%);
-    z-index:10; pointer-events:none; font-size:11px; color:#aaa;
-    letter-spacing:1px; min-width:140px;
+    position:fixed; left:12px; top:50%; transform:translateY(-50%);
+    z-index:10; pointer-events:none; font-size:11px; color:#ccc;
+    letter-spacing:1px; min-width:150px;
+    background:rgba(0,0,0,.85); border:1px solid rgba(0,255,255,.18);
+    padding:12px 14px;
   }
-  #stats-topology { color:#0ff; font-size:11px; margin-bottom:8px; font-weight:bold; }
-  #stats-counts   { color:#adf; font-size:11px; line-height:2.0; }
-  #stats-roles    { color:#9bf; font-size:11px; line-height:2.0; margin-top:4px; }
-  #stats-tick     { color:#0d0; font-size:11px; line-height:2.0; }
-  .legend-item { display:flex; align-items:center; gap:7px; margin:4px 0; font-size:11px; color:#aaa; }
+  #stats-topology { color:#0ff; font-size:11px; margin-bottom:10px; font-weight:bold; }
+  #stats-counts   { color:#eee; font-size:11px; line-height:2.0; }
+  #stats-roles    { color:#ddd; font-size:11px; line-height:2.0; margin-top:4px; }
+  #stats-tick     { color:#afa; font-size:11px; line-height:2.0; }
+  .legend-item { display:flex; align-items:center; gap:7px; margin:4px 0; font-size:11px; color:#ccc; }
   .legend-dot  { width:9px; height:9px; border-radius:50%; flex-shrink:0; }
 
   /* Epoch tooltip */
   #tooltip-chip {
     position:fixed; z-index:30; pointer-events:none;
-    background:rgba(0,0,0,.92); border:1px solid rgba(0,255,255,.3);
-    padding:8px 12px; font-size:11px; color:#0ff; letter-spacing:1px;
-    max-width:220px; line-height:1.7; display:none;
+    background:rgba(0,0,0,.95); border:1px solid rgba(0,255,255,.4);
+    padding:8px 12px; font-size:11px; color:#fff; letter-spacing:1px;
+    max-width:240px; line-height:1.8; display:none;
   }
-  .tooltip-row { color:#0d0; font-size:11px; }
+  .tooltip-row { color:#afa; font-size:11px; }
 </style>
 </head>
 <body>
@@ -717,7 +717,7 @@ function getOrCreateNode(id, label, role, name) {
   scene.add(mesh); scene.add(wire); scene.add(ring);
 
   const el = document.createElement('div');
-  el.style.cssText = 'position:fixed;pointer-events:none;z-index:5;font-family:"Courier New",monospace;font-size:11px;color:#0ff;text-shadow:0 0 6px #0ff;text-align:center;white-space:pre;line-height:1.4;';
+  el.style.cssText = 'position:fixed;pointer-events:none;z-index:5;font-family:"Courier New",monospace;font-size:11px;color:#fff;background:rgba(0,0,0,.72);padding:1px 5px;text-align:center;white-space:pre;line-height:1.5;';
   document.body.appendChild(el);
 
   const nd = {
@@ -1215,11 +1215,13 @@ function updateLabels() {
     tempV.copy(n.mesh.position).project(camera);
     const x = (tempV.x*.5+.5)*innerWidth;
     const y = (tempV.y*-.5+.5)*innerHeight;
-    n.label_el.style.left = (x-18)+'px';
+    n.label_el.style.left = (x-24)+'px';
     n.label_el.style.top  = (y+22)+'px';
-    n.label_el.textContent = `${n.name||n.label}\n${n.role}\n${n.status||'Idle'}`;
-    const c = statusToEmissive(n.status || 'Idle');
-    n.label_el.style.color = `rgb(${(c.r*255)|0},${(c.g*255)|0},${(c.b*255)|0})`;
+    n.label_el.textContent = `${n.name||n.label}\n${n.role} · ${n.status||'Idle'}`;
+    // Use bright status indicator color, not the dark 3D emissive value
+    const statusColors = { Idle:'#7bf', Running:'#4f4', Suspended:'#fa0', Failed:'#f44', Terminated:'#888' };
+    const sc = statusColors[n.status||'Idle'] || '#7bf';
+    n.label_el.style.borderLeft = `3px solid ${sc}`;
   }
 }
 
