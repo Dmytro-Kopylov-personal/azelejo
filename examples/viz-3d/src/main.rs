@@ -682,6 +682,22 @@ const nodeGeo = new THREE.IcosahedronGeometry(0.38, 2);
 const cageGeo = new THREE.EdgesGeometry(new THREE.IcosahedronGeometry(0.41, 2));
 const tempV   = new THREE.Vector3();
 
+// Per-role geometry pairs [meshGeo, cageGeo] — each node gets its own instance
+function roleGeometry(role) {
+  switch(role) {
+    case 'Gateway':    { const g = new THREE.OctahedronGeometry(0.44, 0);
+                         return [g, new THREE.EdgesGeometry(g)]; }
+    case 'Supervisor': { const g = new THREE.BoxGeometry(0.60, 0.60, 0.60);
+                         return [g, new THREE.EdgesGeometry(g)]; }
+    case 'Sensor':     { const g = new THREE.TetrahedronGeometry(0.50, 0);
+                         return [g, new THREE.EdgesGeometry(g)]; }
+    case 'Actuator':   { const g = new THREE.ConeGeometry(0.30, 0.72, 8);
+                         const gc = new THREE.ConeGeometry(0.32, 0.75, 8);
+                         return [g, new THREE.EdgesGeometry(gc)]; }
+    default:           return [nodeGeo, cageGeo];  // Worker — shared
+  }
+}
+
 function getOrCreateNode(id, label, role, name) {
   if (nodes.has(id)) return nodes.get(id);
 
@@ -699,9 +715,10 @@ function getOrCreateNode(id, label, role, name) {
     metalness:0.4, roughness:0.3,
     transparent:true, opacity:1,
   });
-  const mesh = new THREE.Mesh(nodeGeo, mat);
-  const wire = new THREE.LineSegments(cageGeo,
-    new THREE.LineBasicMaterial({ color:rc.wire, transparent:true, opacity:0.35 }));
+  const [mGeo, wGeo] = roleGeometry(role);
+  const mesh = new THREE.Mesh(mGeo, mat);
+  const wire = new THREE.LineSegments(wGeo,
+    new THREE.LineBasicMaterial({ color:rc.wire, transparent:true, opacity:0.45 }));
 
   const ringGeo = new THREE.TorusGeometry(0.52, 0.03, 8, 24);
   const ringMat = new THREE.MeshBasicMaterial({ color:0x00ffff, transparent:true, opacity:0 });
@@ -972,8 +989,10 @@ async function refreshGraphState() {
 
     for (const [id, n] of nodes) {
       if (!seenNodes.has(id)) {
-        n.mesh.geometry.dispose(); n.mesh.material.dispose();
-        n.wire.geometry.dispose(); n.wire.material.dispose();
+        // Only dispose geometry for non-Worker roles (Workers share global nodeGeo/cageGeo)
+        if (n.role !== 'Worker') { n.mesh.geometry.dispose(); n.wire.geometry.dispose(); }
+        n.mesh.material.dispose();
+        n.wire.material.dispose();
         n.ring.geometry.dispose(); n.ring.material.dispose();
         scene.remove(n.mesh); scene.remove(n.wire); scene.remove(n.ring);
         n.label_el.remove(); nodes.delete(id);
