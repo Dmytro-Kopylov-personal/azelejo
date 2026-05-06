@@ -701,12 +701,13 @@ function roleGeometry(role) {
 function getOrCreateNode(id, label, role, name) {
   if (nodes.has(id)) return nodes.get(id);
 
+  // Role colour palette — base (body fill), emissive (glow), wire (cage), cssAccent (label pill)
   const roleColors = {
-    Worker:     { base:0x001133, emissive:0x1a44ff, wire:0x0099ff },
-    Gateway:    { base:0x1a0a00, emissive:0xff8800, wire:0xffaa33 },
-    Supervisor: { base:0x130011, emissive:0xcc00ff, wire:0xdd44ff },
-    Sensor:     { base:0x001a0a, emissive:0x00ff88, wire:0x00cc66 },
-    Actuator:   { base:0x1a0011, emissive:0xff4488, wire:0xff6699 },
+    Worker:     { base:0x0a1a3a, emissive:0x2266ff, wire:0x44aaff, cssAccent:'#44aaff' },
+    Gateway:    { base:0x2a1500, emissive:0xff7700, wire:0xffbb44, cssAccent:'#ffbb44' },
+    Supervisor: { base:0x220033, emissive:0xbb00ff, wire:0xee55ff, cssAccent:'#ee55ff' },
+    Sensor:     { base:0x002a10, emissive:0x00ff66, wire:0x33ffaa, cssAccent:'#33ffaa' },
+    Actuator:   { base:0x2a000f, emissive:0xff1155, wire:0xff5588, cssAccent:'#ff5588' },
   };
   const rc = roleColors[role] || roleColors.Worker;
 
@@ -734,11 +735,11 @@ function getOrCreateNode(id, label, role, name) {
   scene.add(mesh); scene.add(wire); scene.add(ring);
 
   const el = document.createElement('div');
-  el.style.cssText = 'position:fixed;pointer-events:none;z-index:5;font-family:"Courier New",monospace;font-size:11px;color:#fff;background:rgba(0,0,0,.72);padding:1px 5px;text-align:center;white-space:pre;line-height:1.5;';
+  el.style.cssText = `position:fixed;pointer-events:none;z-index:5;font-family:"Courier New",monospace;font-size:11px;color:#fff;background:rgba(0,0,0,.82);padding:1px 5px;text-align:center;white-space:pre;line-height:1.5;border-left:3px solid ${rc.cssAccent};`;
   document.body.appendChild(el);
 
   const nd = {
-    id, label, name: name||label, role: role||'Worker',
+    id, label, name: name||label, role: role||'Worker', roleAccent: rc.cssAccent,
     mesh, wire, ring, label_el:el,
     pos:{x:px,y:py,z:pz}, vel:{x:0,y:0,z:0},
     count:0, tickAnim:0, status:'Idle', mailbox_len:0, stateData:{},
@@ -1237,10 +1238,11 @@ function updateLabels() {
     n.label_el.style.left = (x-24)+'px';
     n.label_el.style.top  = (y+22)+'px';
     n.label_el.textContent = `${n.name||n.label}\n${n.role} · ${n.status||'Idle'}`;
-    // Use bright status indicator color, not the dark 3D emissive value
+    // Left border = role color (identity), right border = status color (health)
     const statusColors = { Idle:'#7bf', Running:'#4f4', Suspended:'#fa0', Failed:'#f44', Terminated:'#888' };
     const sc = statusColors[n.status||'Idle'] || '#7bf';
-    n.label_el.style.borderLeft = `3px solid ${sc}`;
+    n.label_el.style.borderLeft  = `3px solid ${n.roleAccent||'#7bf'}`;
+    n.label_el.style.borderRight = `3px solid ${sc}`;
   }
 }
 
