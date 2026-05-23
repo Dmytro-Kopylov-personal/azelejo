@@ -1,5 +1,7 @@
 # Azulejos
 
+[![CI](https://github.com/Dmytro-Kopylov-personal/azelejo/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Dmytro-Kopylov-personal/azelejo/actions/workflows/ci.yml)
+
 **Azulejos** is an experimental implementation of an **attested cellular graph runtime**.
 
 It explores a runtime model where small WASM programs execute as isolated **cells**, cells form governed **graphs**, and system behavior emerges through explicit **state transitions**, **messaging**, and **policy-bound interaction**.
