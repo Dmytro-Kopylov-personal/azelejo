@@ -4,6 +4,8 @@ Thank you for helping explore the cellular graph runtime model.
 
 ## Build and test
 
+Requires **Rust 1.95** (see `rust-toolchain.toml`; `rustup` will install it automatically).
+
 ```bash
 cargo build --workspace
 cargo test --workspace
