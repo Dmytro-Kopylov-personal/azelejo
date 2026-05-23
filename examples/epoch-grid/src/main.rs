@@ -10,8 +10,8 @@
 //!   cargo run -p epoch-grid
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -50,19 +50,19 @@ fn make_app() -> axum::Router {
     let conn = Arc::new(std::sync::Mutex::new(conn));
 
     let state = Arc::new(control_plane::state::AppState {
-        runtime:       Arc::new(runtime::engine::WasmtimeEngine::new().unwrap()),
-        state_store:   Arc::new(state_store::SqliteStateStore::new(Arc::clone(&conn))),
-        module_store:  Arc::new(runtime::module_store::InMemoryModuleStore::new()),
+        runtime: Arc::new(runtime::engine::WasmtimeEngine::new().unwrap()),
+        state_store: Arc::new(state_store::SqliteStateStore::new(Arc::clone(&conn))),
+        module_store: Arc::new(runtime::module_store::InMemoryModuleStore::new()),
         cell_registry: Arc::new(state_store::SqliteCellRegistry::new(Arc::clone(&conn))),
-        graph:         Arc::new(graph::store::SqlitePetgraphStore::new(Arc::clone(&conn)).unwrap()),
-        messaging:     Arc::new(messaging::mailbox::InProcessMessaging::new()),
-        audit:         Arc::new(audit::sqlite::SqliteAuditLog::new(Arc::clone(&conn))),
+        graph: Arc::new(graph::store::SqlitePetgraphStore::new(Arc::clone(&conn)).unwrap()),
+        messaging: Arc::new(messaging::mailbox::InProcessMessaging::new()),
+        audit: Arc::new(audit::sqlite::SqliteAuditLog::new(Arc::clone(&conn))),
         policy_engine: Arc::new(policy::engine::DefaultPolicyEngine),
-        epoch:         Arc::new(AtomicU64::new(0)),
-        tick_lock:     Arc::new(tokio::sync::Mutex::new(())),
+        epoch: Arc::new(AtomicU64::new(0)),
+        tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
-        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
+        scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
     control_plane::router::build(state)
@@ -76,51 +76,72 @@ async fn body_json(body: Body) -> Value {
 }
 
 async fn post_json(app: &axum::Router, uri: &str, body: &Value) -> (StatusCode, Value) {
-    let resp = app.clone().oneshot(
-        Request::builder()
-            .method("POST")
-            .uri(uri)
-            .header("Content-Type", "application/json")
-            .body(Body::from(serde_json::to_vec(body).unwrap()))
-            .unwrap(),
-    ).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("Content-Type", "application/json")
+                .body(Body::from(serde_json::to_vec(body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     let status = resp.status();
     (status, body_json(resp.into_body()).await)
 }
 
 async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
-    let resp = app.clone().oneshot(
-        Request::builder()
-            .method("GET")
-            .uri(uri)
-            .body(Body::empty())
-            .unwrap(),
-    ).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     let status = resp.status();
     (status, body_json(resp.into_body()).await)
 }
 
 async fn post_empty(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
-    let resp = app.clone().oneshot(
-        Request::builder()
-            .method("POST")
-            .uri(uri)
-            .body(Body::empty())
-            .unwrap(),
-    ).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     let status = resp.status();
     (status, body_json(resp.into_body()).await)
 }
 
-async fn post_bytes(app: &axum::Router, uri: &str, bytes: Vec<u8>, ct: &str) -> (StatusCode, Value) {
-    let resp = app.clone().oneshot(
-        Request::builder()
-            .method("POST")
-            .uri(uri)
-            .header("Content-Type", ct)
-            .body(Body::from(bytes))
-            .unwrap(),
-    ).await.unwrap();
+async fn post_bytes(
+    app: &axum::Router,
+    uri: &str,
+    bytes: Vec<u8>,
+    ct: &str,
+) -> (StatusCode, Value) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("Content-Type", ct)
+                .body(Body::from(bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     let status = resp.status();
     (status, body_json(resp.into_body()).await)
 }
@@ -151,7 +172,11 @@ async fn print_chain_from_ids(app: &axum::Router, transition_ids: &[String], cel
 
     println!();
     println!("══════════════════════════════════════════════════════════════════════");
-    println!("  🔗 Merkle Audit Chain — {} ({} transitions)", cell_label, transition_ids.len());
+    println!(
+        "  🔗 Merkle Audit Chain — {} ({} transitions)",
+        cell_label,
+        transition_ids.len()
+    );
     println!("══════════════════════════════════════════════════════════════════════");
     println!();
 
@@ -162,7 +187,11 @@ async fn print_chain_from_ids(app: &axum::Router, transition_ids: &[String], cel
         let (s, r) = get_json(app, &format!("/transitions/{tid}")).await;
         records.push(if s == StatusCode::OK { r } else { Value::Null });
         let (s2, r2) = get_json(app, &format!("/transitions/{tid}/receipt")).await;
-        receipts.push(if s2 == StatusCode::OK { r2 } else { Value::Null });
+        receipts.push(if s2 == StatusCode::OK {
+            r2
+        } else {
+            Value::Null
+        });
     }
 
     // Verify chain using prev_record_digest pointers: record[n+1].prev_record_digest
@@ -178,7 +207,8 @@ async fn print_chain_from_ids(app: &axum::Router, transition_ids: &[String], cel
                 records[i]["prev_record_digest"].is_null()
             } else {
                 // Non-genesis: must have a non-null, non-empty prev_record_digest
-                records[i]["prev_record_digest"].as_str()
+                records[i]["prev_record_digest"]
+                    .as_str()
                     .map(|s| !s.is_empty())
                     .unwrap_or(false)
             }
@@ -200,13 +230,19 @@ async fn print_chain_from_ids(app: &axum::Router, transition_ids: &[String], cel
 
         // State digests come from the receipt
         let state_before = receipt["state_before_digest"].as_str().unwrap_or("?");
-        let state_after  = receipt["state_after_digest"].as_str().unwrap_or("?");
+        let state_after = receipt["state_after_digest"].as_str().unwrap_or("?");
 
-        println!("  [{:>2}] {} …{}", i + 1, &tid[..8], &tid[tid.len()-4..]);
+        println!("  [{:>2}] {} …{}", i + 1, &tid[..8], &tid[tid.len() - 4..]);
         println!("       Event  : {event}");
         println!("       Time   : {created}");
-        println!("       Before : {}…", &state_before[..16.min(state_before.len())]);
-        println!("       After  : {}…", &state_after[..16.min(state_after.len())]);
+        println!(
+            "       Before : {}…",
+            &state_before[..16.min(state_before.len())]
+        );
+        println!(
+            "       After  : {}…",
+            &state_after[..16.min(state_after.len())]
+        );
 
         // Chain verification
         if chain_ok[i] {
@@ -214,8 +250,11 @@ async fn print_chain_from_ids(app: &axum::Router, transition_ids: &[String], cel
                 println!("       Chain  : ✅ Genesis — no prev_record_digest (correct)");
             } else {
                 let prev = prev_record.as_deref().unwrap_or("?");
-                println!("       Chain  : ✅ Has prev_record_digest → {}…{}",
-                    &prev[..8], &prev[prev.len()-4..]);
+                println!(
+                    "       Chain  : ✅ Has prev_record_digest → {}…{}",
+                    &prev[..8],
+                    &prev[prev.len() - 4..]
+                );
             }
         } else {
             println!("       Chain  : ❌ Chain link missing or invalid");
@@ -223,9 +262,9 @@ async fn print_chain_from_ids(app: &axum::Router, transition_ids: &[String], cel
 
         // Receipt digest summary
         if !receipt.is_null() {
-            let input_d  = receipt["input_digest"].as_str().unwrap_or("?");
+            let input_d = receipt["input_digest"].as_str().unwrap_or("?");
             let policy_d = receipt["policy_digest"].as_str().unwrap_or("?");
-            let out_d    = receipt["output_digest"].as_str().unwrap_or("?");
+            let out_d = receipt["output_digest"].as_str().unwrap_or("?");
             println!("       Input Ð: {}…", &input_d[..16.min(input_d.len())]);
             println!("       Out   Ð: {}…", &out_d[..16.min(out_d.len())]);
             println!("       Policy Ð: {}…", &policy_d[..16.min(policy_d.len())]);
@@ -237,7 +276,11 @@ async fn print_chain_from_ids(app: &axum::Router, transition_ids: &[String], cel
     let verified = chain_ok.iter().filter(|&&ok| ok).count();
 
     println!("  ─────────────────────────────────────────────────────────────");
-    println!("  Chain integrity: {}/{} links verified ✅", verified, transition_ids.len());
+    println!(
+        "  Chain integrity: {}/{} links verified ✅",
+        verified,
+        transition_ids.len()
+    );
     println!("══════════════════════════════════════════════════════════════════════");
 }
 
@@ -245,14 +288,15 @@ async fn print_chain_from_ids(app: &axum::Router, transition_ids: &[String], cel
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter("warn")
-        .init();
+    tracing_subscriber::fmt().with_env_filter("warn").init();
 
     println!();
     println!("╔══════════════════════════════════════════════════════════╗");
     println!("║           AZULEJOS  —  EPOCH GRID DEMO                  ║");
-    println!("║  5×5 WASM cells  •  {} ticks  •  cryptographic receipts ║", TICKS);
+    println!(
+        "║  5×5 WASM cells  •  {} ticks  •  cryptographic receipts ║",
+        TICKS
+    );
     println!("╚══════════════════════════════════════════════════════════╝");
 
     let app = make_app();
@@ -270,8 +314,8 @@ async fn main() {
     let policy = azulejos_core::Policy::default_worker().unwrap();
     let mut cell_ids: [[String; GRID]; GRID] = Default::default();
 
-    for row in 0..GRID {
-        for col in 0..GRID {
+    for row_cells in cell_ids.iter_mut() {
+        for slot in row_cells.iter_mut() {
             let req = serde_json::json!({
                 "module_id": module_id,
                 "role": "Worker",
@@ -279,7 +323,7 @@ async fn main() {
             });
             let (s, b) = post_json(&app, "/cells", &req).await;
             assert_eq!(s, StatusCode::CREATED, "cell create failed: {b}");
-            cell_ids[row][col] = b["cell_id"].as_str().unwrap().to_string();
+            *slot = b["cell_id"].as_str().unwrap().to_string();
         }
     }
     println!("✅  {} cells ready", GRID * GRID);
@@ -332,10 +376,7 @@ async fn main() {
         // Build a map: cell_id → transition_id from this tick
         let mut tid_map: HashMap<String, String> = HashMap::new();
         for r in results {
-            if let (Some(cid), Some(tid)) = (
-                r["cell_id"].as_str(),
-                r["transition_id"].as_str(),
-            ) {
+            if let (Some(cid), Some(tid)) = (r["cell_id"].as_str(), r["transition_id"].as_str()) {
                 tid_map.insert(cid.to_string(), tid.to_string());
             }
         }
@@ -348,9 +389,9 @@ async fn main() {
         // Read count values from audit receipts (state_after_digest is a hash,
         // but we can infer count = epoch since each cell increments by 1/tick).
         // Since the increment is deterministic (delta=1, no conflicts), count = epoch.
-        for row in 0..GRID {
-            for col in 0..GRID {
-                counts[row][col] = epoch as i64;
+        for row in counts.iter_mut() {
+            for c in row.iter_mut() {
+                *c = epoch as i64;
             }
         }
 
@@ -365,13 +406,23 @@ async fn main() {
     // ── Summary stats ──────────────────────────────────────────────────────────
     println!();
     println!("  ┌─ Summary ─────────────────────────────────────────────────┐");
-    println!("  │  Epochs completed : {:<3}                                   │", TICKS);
-    println!("  │  Cells executed   : {:<3} per epoch ({} total transitions)  │",
-        GRID * GRID, TICKS * GRID * GRID);
-    println!("  │  Receipts issued  : {:<5} (5 digests each)                 │",
-        TICKS * GRID * GRID);
-    println!("  │  Audit records    : {:<5} (Merkle-chained per cell)         │",
-        TICKS * GRID * GRID);
+    println!(
+        "  │  Epochs completed : {:<3}                                   │",
+        TICKS
+    );
+    println!(
+        "  │  Cells executed   : {:<3} per epoch ({} total transitions)  │",
+        GRID * GRID,
+        TICKS * GRID * GRID
+    );
+    println!(
+        "  │  Receipts issued  : {:<5} (5 digests each)                 │",
+        TICKS * GRID * GRID
+    );
+    println!(
+        "  │  Audit records    : {:<5} (Merkle-chained per cell)         │",
+        TICKS * GRID * GRID
+    );
     println!("  └────────────────────────────────────────────────────────────┘");
 
     // ── Merkle audit chain for top-left cell ──────────────────────────────────
@@ -383,14 +434,20 @@ async fn main() {
     println!();
     println!("  📋 What this proves:");
     println!();
-    println!("  1. Every one of the {} transitions has a signed receipt with:", TICKS * GRID * GRID);
+    println!(
+        "  1. Every one of the {} transitions has a signed receipt with:",
+        TICKS * GRID * GRID
+    );
     println!("     • input_digest   — hash of what triggered the cell (tick epoch)");
     println!("     • state_before   — hash of state before execution");
     println!("     • state_after    — hash of state after patch applied");
     println!("     • output_digest  — hash of messages the cell declared intent to send");
     println!("     • policy_digest  — hash of the execution policy that constrained it");
     println!();
-    println!("  2. Cell [0,0]'s {} audit records form a Merkle chain:", tracked_ids.len());
+    println!(
+        "  2. Cell [0,0]'s {} audit records form a Merkle chain:",
+        tracked_ids.len()
+    );
     println!("     record[n].prev_record_digest = SHA256(record[n-1])");
     println!("     → Any tampering with a historical record breaks the chain.");
     println!();
@@ -413,7 +470,10 @@ fn render_grid_with_order(
     executed: &HashMap<String, String>,
 ) {
     // Header
-    println!("  ┌─ Epoch {:>3} ─────────────────────────────────────────┐", epoch);
+    println!(
+        "  ┌─ Epoch {:>3} ─────────────────────────────────────────┐",
+        epoch
+    );
     println!("  │     col    0       1       2       3       4          │");
     println!("  ├────────────────────────────────────────────────────── ┤");
 
@@ -422,13 +482,20 @@ fn render_grid_with_order(
             .map(|col| {
                 let cid = &cell_ids[row][col];
                 let n = counts[row][col];
-                let marker = if executed.contains_key(cid) { shade(n) } else { '?' };
+                let marker = if executed.contains_key(cid) {
+                    shade(n)
+                } else {
+                    '?'
+                };
                 format!("  {:>3}{}", n, marker)
             })
             .collect();
         println!("  │ row {}{}   │", row, cells);
     }
     println!("  └────────────────────────────────────────────────────── ┘");
-    println!("  {} cells ticked  •  {} skipped  •  topo order: row 0 first",
-        executed.len(), (GRID * GRID).saturating_sub(executed.len()));
+    println!(
+        "  {} cells ticked  •  {} skipped  •  topo order: row 0 first",
+        executed.len(),
+        (GRID * GRID).saturating_sub(executed.len())
+    );
 }

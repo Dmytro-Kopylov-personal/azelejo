@@ -1,0 +1,33 @@
+# Contributing to Azulejos
+
+Thank you for helping explore the cellular graph runtime model.
+
+## Build and test
+
+```bash
+cargo build --workspace
+cargo test --workspace
+```
+
+Formatting and lints (also enforced in CI):
+
+```bash
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+## Scope
+
+This project is an **early prototype / research** codebase. Contributions that clarify execution semantics, shrink the runtime, improve observability, or add small illustrative examples are welcome.
+
+Please avoid large framework integrations, speculative distributed-systems features, or production-hardening changes before the core model is stable. The [README non-goals section](README.md#non-goals) explains what is intentionally out of scope for v0.
+
+## Pull requests
+
+- Keep changes focused and documented in the PR description.
+- Add or extend integration tests (`tests/integration/tests/`) when you change HTTP behavior or persistence.
+- Ensure `cargo test --workspace` passes.
+
+## WASM cell modules
+
+Uploaded modules are checked for a minimal **replay contract**: imports from WASI (clock, random, I/O) are rejected at upload time. Modules should only use the Azulejos ABI (`memory`, `alloc`, `run`). See [docs/guide-determinism.md](docs/guide-determinism.md).

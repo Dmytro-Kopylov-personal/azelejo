@@ -74,6 +74,7 @@ impl From<azulejos_core::error::AzulejosError> for ApiError {
             AzulejosError::CellNotIdle(_) => Self::conflict(e.to_string()),
             AzulejosError::RevisionConflict { .. } => Self::conflict(e.to_string()),
             AzulejosError::GraphCycle(_) => Self::conflict(e.to_string()),
+            AzulejosError::DeterminismContract(_) => Self::bad_request(e.to_string()),
             _ => Self::internal(e.to_string()),
         }
     }

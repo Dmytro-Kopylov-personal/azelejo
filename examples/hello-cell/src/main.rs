@@ -51,19 +51,19 @@ fn build_app() -> axum::Router {
     let conn = Arc::new(std::sync::Mutex::new(conn));
 
     let state = Arc::new(AppState {
-        runtime:       Arc::new(WasmtimeEngine::new().expect("wasmtime")),
-        state_store:   Arc::new(SqliteStateStore::new(Arc::clone(&conn))),
-        module_store:  Arc::new(InMemoryModuleStore::new()),
+        runtime: Arc::new(WasmtimeEngine::new().expect("wasmtime")),
+        state_store: Arc::new(SqliteStateStore::new(Arc::clone(&conn))),
+        module_store: Arc::new(InMemoryModuleStore::new()),
         cell_registry: Arc::new(SqliteCellRegistry::new(Arc::clone(&conn))),
-        graph:         Arc::new(SqlitePetgraphStore::new(Arc::clone(&conn)).expect("graph")),
-        messaging:     Arc::new(InProcessMessaging::new()),
-        audit:         Arc::new(SqliteAuditLog::new(Arc::clone(&conn))),
+        graph: Arc::new(SqlitePetgraphStore::new(Arc::clone(&conn)).expect("graph")),
+        messaging: Arc::new(InProcessMessaging::new()),
+        audit: Arc::new(SqliteAuditLog::new(Arc::clone(&conn))),
         policy_engine: Arc::new(policy::engine::DefaultPolicyEngine),
-        epoch:         Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        tick_lock:     Arc::new(tokio::sync::Mutex::new(())),
+        epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
-        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
+        scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
     router::build(state)
@@ -76,18 +76,40 @@ async fn json_body(body: Body) -> serde_json::Value {
     serde_json::from_slice(&bytes).expect("valid JSON")
 }
 
-async fn post_bytes(app: &axum::Router, uri: &str, content_type: &str, body: Vec<u8>) -> (StatusCode, serde_json::Value) {
-    let resp = app.clone()
-        .oneshot(Request::builder().method("POST").uri(uri)
-            .header("content-type", content_type)
-            .body(Body::from(body)).unwrap())
-        .await.unwrap();
+async fn post_bytes(
+    app: &axum::Router,
+    uri: &str,
+    content_type: &str,
+    body: Vec<u8>,
+) -> (StatusCode, serde_json::Value) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", content_type)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     let status = resp.status();
     (status, json_body(resp.into_body()).await)
 }
 
-async fn post_json(app: &axum::Router, uri: &str, body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
-    post_bytes(app, uri, "application/json", serde_json::to_vec(body).unwrap()).await
+async fn post_json(
+    app: &axum::Router,
+    uri: &str,
+    body: &serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    post_bytes(
+        app,
+        uri,
+        "application/json",
+        serde_json::to_vec(body).unwrap(),
+    )
+    .await
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -105,7 +127,11 @@ async fn main() {
     // 1. Register the WASM module
     let wasm = hello_wasm();
     let (status, body) = post_bytes(&app, "/modules", "application/octet-stream", wasm).await;
-    assert_eq!(status, StatusCode::CREATED, "module registration failed: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "module registration failed: {body}"
+    );
     let module_id = body["module_id"].as_str().unwrap().to_string();
     println!("✓ Module registered: {module_id}");
 
@@ -125,11 +151,7 @@ async fn main() {
     let payload_bytes = serde_json::to_vec(&serde_json::json!({"trigger": "run"})).unwrap();
     let payload_b64 = base64::engine::general_purpose::STANDARD.encode(&payload_bytes);
     let invoke_body = serde_json::json!({ "payload": payload_b64 });
-    let (status, body) = post_json(
-        &app,
-        &format!("/cells/{cell_id}/invoke"),
-        &invoke_body,
-    ).await;
+    let (status, body) = post_json(&app, &format!("/cells/{cell_id}/invoke"), &invoke_body).await;
     assert_eq!(status, StatusCode::OK, "invoke failed: {body}");
 
     // 4. Print results
@@ -137,8 +159,14 @@ async fn main() {
     let receipt = &body["receipt"];
 
     println!("\n── Transition ──────────────────────────");
-    println!("  transition_id : {}", transition["transition_id"].as_str().unwrap_or("?"));
-    println!("  status        : {}", serde_json::to_string(&transition["status"]).unwrap_or_default());
+    println!(
+        "  transition_id : {}",
+        transition["transition_id"].as_str().unwrap_or("?")
+    );
+    println!(
+        "  status        : {}",
+        serde_json::to_string(&transition["status"]).unwrap_or_default()
+    );
 
     if let Some(ops) = transition["state_patch"]["ops"].as_array() {
         println!("  state ops     : {} patch op(s)", ops.len());
@@ -156,10 +184,22 @@ async fn main() {
     }
 
     println!("\n── Receipt ─────────────────────────────");
-    println!("  transition_id      : {}", receipt["transition_id"].as_str().unwrap_or("?"));
-    println!("  state_before_digest: {}", receipt["state_before_digest"].as_str().unwrap_or("?"));
-    println!("  state_after_digest : {}", receipt["state_after_digest"].as_str().unwrap_or("?"));
-    println!("  output_digest      : {}", receipt["output_digest"].as_str().unwrap_or("?"));
+    println!(
+        "  transition_id      : {}",
+        receipt["transition_id"].as_str().unwrap_or("?")
+    );
+    println!(
+        "  state_before_digest: {}",
+        receipt["state_before_digest"].as_str().unwrap_or("?")
+    );
+    println!(
+        "  state_after_digest : {}",
+        receipt["state_after_digest"].as_str().unwrap_or("?")
+    );
+    println!(
+        "  output_digest      : {}",
+        receipt["output_digest"].as_str().unwrap_or("?")
+    );
 
     println!("\n✓ hello-cell complete\n");
 }

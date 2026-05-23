@@ -16,6 +16,7 @@ members = [
     "examples/viz-3d",
     "examples/viz-terminal",
     "examples/standalone-cell",
+    "crates/azulejos-mcp",
     "tests/integration",
 ]
 resolver = "2"
@@ -23,7 +24,8 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "TBD"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Dmytro-Kopylov-personal/azelejo"
 
 [workspace.dependencies]
 # Shared types
@@ -88,3 +90,5 @@ async-trait      = { version = "0.1" }
 # Logging
 tracing          = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+fs4              = "0.13"

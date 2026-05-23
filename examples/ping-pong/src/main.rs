@@ -51,19 +51,19 @@ fn build_app() -> axum::Router {
     graph::schema::apply_schema(&conn).expect("graph schema");
     let conn = Arc::new(std::sync::Mutex::new(conn));
     let state = Arc::new(AppState {
-        runtime:       Arc::new(WasmtimeEngine::new().expect("wasmtime")),
-        state_store:   Arc::new(SqliteStateStore::new(Arc::clone(&conn))),
-        module_store:  Arc::new(InMemoryModuleStore::new()),
+        runtime: Arc::new(WasmtimeEngine::new().expect("wasmtime")),
+        state_store: Arc::new(SqliteStateStore::new(Arc::clone(&conn))),
+        module_store: Arc::new(InMemoryModuleStore::new()),
         cell_registry: Arc::new(SqliteCellRegistry::new(Arc::clone(&conn))),
-        graph:         Arc::new(SqlitePetgraphStore::new(Arc::clone(&conn)).expect("graph")),
-        messaging:     Arc::new(InProcessMessaging::new()),
-        audit:         Arc::new(SqliteAuditLog::new(Arc::clone(&conn))),
+        graph: Arc::new(SqlitePetgraphStore::new(Arc::clone(&conn)).expect("graph")),
+        messaging: Arc::new(InProcessMessaging::new()),
+        audit: Arc::new(SqliteAuditLog::new(Arc::clone(&conn))),
         policy_engine: Arc::new(policy::engine::DefaultPolicyEngine),
-        epoch:         Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        tick_lock:     Arc::new(tokio::sync::Mutex::new(())),
+        epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
-        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
+        scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
     router::build(state)
@@ -76,33 +76,61 @@ async fn json_body(body: Body) -> serde_json::Value {
     serde_json::from_slice(&bytes).expect("valid JSON")
 }
 
-async fn post_json(app: &axum::Router, uri: &str, body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
-    let resp = app.clone()
-        .oneshot(Request::builder().method("POST").uri(uri)
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(body).unwrap())).unwrap())
-        .await.unwrap();
+async fn post_json(
+    app: &axum::Router,
+    uri: &str,
+    body: &serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     let s = resp.status();
     (s, json_body(resp.into_body()).await)
 }
 
 async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
-    let resp = app.clone()
-        .oneshot(Request::builder().method("GET").uri(uri)
-            .body(Body::empty()).unwrap())
-        .await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     let s = resp.status();
     (s, json_body(resp.into_body()).await)
 }
 
 async fn register_module(app: &axum::Router, wasm: Vec<u8>) -> String {
-    let resp = app.clone()
-        .oneshot(Request::builder().method("POST").uri("/modules")
-            .header("content-type", "application/octet-stream")
-            .body(Body::from(wasm)).unwrap())
-        .await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/modules")
+                .header("content-type", "application/octet-stream")
+                .body(Body::from(wasm))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
-    json_body(resp.into_body()).await["module_id"].as_str().unwrap().to_string()
+    json_body(resp.into_body()).await["module_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 async fn create_cell(app: &axum::Router, module_id: &str) -> String {
@@ -120,7 +148,12 @@ async fn create_cell(app: &axum::Router, module_id: &str) -> String {
 async fn invoke_cell(app: &axum::Router, cell_id: &str) -> serde_json::Value {
     let payload_b64 = base64::engine::general_purpose::STANDARD
         .encode(serde_json::to_vec(&json!({"trigger":"run"})).unwrap());
-    let (s, b) = post_json(app, &format!("/cells/{cell_id}/invoke"), &json!({"payload": payload_b64})).await;
+    let (s, b) = post_json(
+        app,
+        &format!("/cells/{cell_id}/invoke"),
+        &json!({"payload": payload_b64}),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "invoke failed: {b}");
     b
 }
@@ -164,8 +197,16 @@ async fn main() {
     // 3. Invoke ping cell — increments its count
     let result = invoke_cell(&app, &ping_id).await;
     println!("── Invoke ping ─────────────────────────");
-    println!("  transition : {}", result["transition"]["transition_id"].as_str().unwrap_or("?"));
-    println!("  status     : {}", serde_json::to_string(&result["transition"]["status"]).unwrap_or_default());
+    println!(
+        "  transition : {}",
+        result["transition"]["transition_id"]
+            .as_str()
+            .unwrap_or("?")
+    );
+    println!(
+        "  status     : {}",
+        serde_json::to_string(&result["transition"]["status"]).unwrap_or_default()
+    );
 
     // 4. Send ping → pong
     let msg_body = json!({"from": ping_id, "to": pong_id, "channel": "ch-ping-pong", "payload": {"type": "ping", "seq": 1}});
@@ -181,7 +222,8 @@ async fn main() {
     let msgs = mailbox.as_array().unwrap();
     println!("\n── Pong mailbox ({} message(s)) ─────────", msgs.len());
     for msg in msgs {
-        println!("  from={} channel={} id={}",
+        println!(
+            "  from={} channel={} id={}",
             msg["from"].as_str().unwrap_or("?"),
             msg["channel_id"].as_str().unwrap_or("?"),
             msg["message_id"].as_str().unwrap_or("?"),
@@ -202,7 +244,8 @@ async fn main() {
     let msgs = mailbox.as_array().unwrap();
     println!("\n── Ping mailbox ({} message(s)) ─────────", msgs.len());
     for msg in msgs {
-        println!("  from={} channel={} id={}",
+        println!(
+            "  from={} channel={} id={}",
             msg["from"].as_str().unwrap_or("?"),
             msg["channel_id"].as_str().unwrap_or("?"),
             msg["message_id"].as_str().unwrap_or("?"),

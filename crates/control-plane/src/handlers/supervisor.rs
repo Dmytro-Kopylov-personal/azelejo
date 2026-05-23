@@ -91,12 +91,16 @@ pub async fn supervisor_action(
         ))
     })?;
 
-    let (can_inspect, can_restart, can_terminate) =
-        if let EdgeKind::Supervisory { can_inspect, can_restart, can_terminate } = edge.kind {
-            (can_inspect, can_restart, can_terminate)
-        } else {
-            unreachable!("edge kind already verified above")
-        };
+    let (can_inspect, can_restart, can_terminate) = if let EdgeKind::Supervisory {
+        can_inspect,
+        can_restart,
+        can_terminate,
+    } = edge.kind
+    {
+        (can_inspect, can_restart, can_terminate)
+    } else {
+        unreachable!("edge kind already verified above")
+    };
 
     match req.action.as_str() {
         "inspect" => {
@@ -191,7 +195,9 @@ pub async fn supervisor_action(
 
         other => Ok((
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("unknown action '{other}'; valid: inspect, restart, terminate") })),
+            Json(
+                json!({ "error": format!("unknown action '{other}'; valid: inspect, restart, terminate") }),
+            ),
         )),
     }
 }

@@ -27,9 +27,7 @@ pub trait MessagingLayer: Send + Sync {
 
     /// Dump all non-empty mailboxes.
     /// Used by the snapshot engine.
-    async fn dump_all_mailboxes(
-        &self,
-    ) -> Result<std::collections::HashMap<CellId, Vec<Message>>>;
+    async fn dump_all_mailboxes(&self) -> Result<std::collections::HashMap<CellId, Vec<Message>>>;
 
     /// Replace all mailboxes with the provided snapshot data.
     ///

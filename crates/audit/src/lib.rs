@@ -37,7 +37,11 @@ pub(crate) fn transition_status_to_event_type(status: &TransitionStatus) -> &'st
 #[async_trait::async_trait]
 pub trait AuditLog: Send + Sync {
     /// Record a completed transition and persist its receipt atomically.
-    async fn record_transition(&self, result: &TransitionResult, receipt: &Receipt) -> Result<AuditId>;
+    async fn record_transition(
+        &self,
+        result: &TransitionResult,
+        receipt: &Receipt,
+    ) -> Result<AuditId>;
 
     /// Retrieve all audit records for a trace, ordered by creation time.
     async fn get_trace(&self, trace_id: &TraceId) -> Result<Vec<AuditRecord>>;
@@ -49,6 +53,6 @@ pub trait AuditLog: Send + Sync {
     async fn get_audit_record(&self, transition_id: &TransitionId) -> Result<AuditRecord>;
 }
 
+pub mod memory;
 pub mod schema;
 pub mod sqlite;
-pub mod memory;

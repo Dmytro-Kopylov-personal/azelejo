@@ -2,26 +2,30 @@
 //!
 //! Terminal (TUI) alternative to viz-3d. Same in-process engine, ratatui UI.
 //!
-//! Keyboard:
-//!   T / Enter     — single tick
-//!   A             — toggle auto-tick
-//!   + / -         — change auto-tick speed
-//!   Q / Esc       — quit
-//!   Space / V     — toggle History mode (epoch timeline)
-//!   ← / H         — step back one epoch (in History mode)
-//!   → / L         — step forward one epoch / back to Live
+//! ## Keyboard
 //!
-//! Topology (same as viz-3d):
-//!   TOPOLOGY=grid[:RxC]          (default grid:5x5)
-//!   TOPOLOGY=ring[:N]
-//!   TOPOLOGY=star[:N]
-//!   TOPOLOGY=chain[:N]
-//!   TOPOLOGY=pipeline[:N]
-//!   TOPOLOGY=watchdog[:N]        (default 3 workers)
-//!   TOPOLOGY=assembly-line[:N]   (default 3 stages)
+//! - `T` / `Enter` — single tick
+//! - `A` — toggle auto-tick
+//! - `+` / `-` — change auto-tick speed
+//! - `Q` / `Esc` — quit
+//! - `Space` / `V` — toggle History mode (epoch timeline)
+//! - `←` / `H` — step back one epoch (in History mode)
+//! - `→` / `L` — step forward one epoch / back to Live
+//! - `Tab` — cycle right panel in Live mode: tick log, server tick-history, mailbox
+//!
+//! ## Topology (same as viz-3d)
+//!
+//! - `TOPOLOGY=grid[:RxC]` (default grid:5x5)
+//! - `TOPOLOGY=ring[:N]`
+//! - `TOPOLOGY=star[:N]`
+//! - `TOPOLOGY=chain[:N]`
+//! - `TOPOLOGY=pipeline[:N]`
+//! - `TOPOLOGY=watchdog[:N]` (default 3 workers)
+//! - `TOPOLOGY=assembly-line[:N]` (default 3 stages)
 
 mod topology;
 
+use azulejos_core::ids::CellId;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -76,6 +80,8 @@ fn logger_wasm() -> Vec<u8> {
 
 #[derive(Clone)]
 struct NodeRecord {
+    /// Full UUID for mailbox / tracing lookups.
+    full_id: String,
     id: String,
     role: String,
     status: String,
@@ -107,6 +113,16 @@ struct CellExecRecord {
     status: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveRightPanel {
+    /// Rolling tick invocation log for this session.
+    TickLog,
+    /// Backend `tick_history` ring buffer (canonical server summaries).
+    ServerTicks,
+    /// Non-consuming mailbox peek for selected cell (`GET /mailbox` analogue).
+    Mailbox,
+}
+
 #[derive(Clone, PartialEq)]
 enum ViewMode {
     Live,
@@ -121,6 +137,9 @@ struct TuiApp {
     logs: Vec<LogEntry>,
     history: Vec<EpochSummary>,
     view_mode: ViewMode,
+    live_right: LiveRightPanel,
+    server_tick_lines: Vec<String>,
+    mailbox_lines: Vec<String>,
     history_offset: usize,
     epoch: u64,
     table_state: TableState,
@@ -132,7 +151,11 @@ struct TuiApp {
 
 impl TuiApp {
     async fn refresh_nodes(&mut self) {
-        self.epoch = self.app_state.epoch.load(std::sync::atomic::Ordering::SeqCst);
+        self.epoch = self
+            .app_state
+            .epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        self.refresh_server_tick_summaries().await;
         let Ok(cells) = self.app_state.cell_registry.list().await else {
             return;
         };
@@ -168,6 +191,7 @@ impl TuiApp {
                 };
                 let id_str = cell.id.0.to_string();
                 NodeRecord {
+                    full_id: id_str.clone(),
                     id: id_str[..8.min(id_str.len())].to_string(),
                     role: format!("{:?}", cell.role),
                     status: format!("{:?}", cell.status),
@@ -178,14 +202,69 @@ impl TuiApp {
             .collect();
     }
 
+    async fn refresh_server_tick_summaries(&mut self) {
+        let hist = self.app_state.tick_history.lock().await;
+        self.server_tick_lines = hist
+            .latest(32)
+            .into_iter()
+            .map(|r| {
+                let ok = r
+                    .cell_results
+                    .iter()
+                    .filter(|c| !c.skipped && !c.failed)
+                    .count();
+                let skips = r.cell_results.iter().filter(|c| c.skipped).count();
+                format!(
+                    "ep:{:04} ok:{} skip:{} drops:{}",
+                    r.epoch,
+                    ok,
+                    skips,
+                    r.dropped_messages.len()
+                )
+            })
+            .collect();
+    }
+
+    async fn refresh_mailbox_for_selection(&mut self) {
+        self.mailbox_lines.clear();
+        let Some(sel) = self.table_state.selected() else {
+            self.mailbox_lines.push("(select a row)".to_string());
+            return;
+        };
+        let Some(rec) = self.nodes.get(sel) else {
+            return;
+        };
+        let Ok(uuid) = uuid::Uuid::parse_str(&rec.full_id) else {
+            self.mailbox_lines.push("(bad cell uuid)".to_string());
+            return;
+        };
+        let cell_id = CellId(uuid);
+        let Ok(msgs) = self.app_state.messaging.mailbox_snapshot(&cell_id).await else {
+            self.mailbox_lines.push("(mailbox read error)".to_string());
+            return;
+        };
+        if msgs.is_empty() {
+            self.mailbox_lines.push("(empty mailbox)".to_string());
+            return;
+        }
+        for m in msgs.into_iter().take(16) {
+            self.mailbox_lines.push(format!(
+                "{:?} from:{} {}b",
+                m.channel_id,
+                m.from.0.to_string().chars().take(8).collect::<String>(),
+                m.payload.len(),
+            ));
+        }
+    }
+
     async fn do_tick(&mut self) {
         if self.ticking {
             return;
         }
         self.ticking = true;
-        let result = control_plane::handlers::tick::advance_tick(
-            axum::extract::State(Arc::clone(&self.app_state)),
-        )
+        let result = control_plane::handlers::tick::advance_tick(axum::extract::State(Arc::clone(
+            &self.app_state,
+        )))
         .await;
         self.ticking = false;
 
@@ -261,11 +340,27 @@ fn draw(f: &mut Frame, app: &mut TuiApp) {
 
     // Header
     let auto_indicator = if app.view_mode == ViewMode::History {
-        format!("◄ HISTORY ep:{:04} ►", app.history.get(app.history_offset).map(|e| e.epoch).unwrap_or(0))
+        format!(
+            "◄ HISTORY ep:{:04} ►",
+            app.history
+                .get(app.history_offset)
+                .map(|e| e.epoch)
+                .unwrap_or(0)
+        )
     } else if app.auto_tick {
-        format!("▶ AUTO  spd:{}", app.tick_speed)
+        let live = match app.live_right {
+            LiveRightPanel::TickLog => "LOG",
+            LiveRightPanel::ServerTicks => "Ticks",
+            LiveRightPanel::Mailbox => "Mailbox",
+        };
+        format!("▶ AUTO  spd:{} [{}]", app.tick_speed, live)
     } else {
-        format!("  IDLE  spd:{}", app.tick_speed)
+        let live = match app.live_right {
+            LiveRightPanel::TickLog => "LOG",
+            LiveRightPanel::ServerTicks => "Ticks",
+            LiveRightPanel::Mailbox => "Mailbox",
+        };
+        format!("  IDLE  spd:{} [{}]", app.tick_speed, live)
     };
     let header_text = format!(
         " ⬡ AZULEJOS TERMINAL VISUALIZER   epoch: {:04}   {} ",
@@ -291,15 +386,13 @@ fn draw(f: &mut Frame, app: &mut TuiApp) {
         .split(outer[1]);
 
     // Cells table
-    let header_cells = ["ID", "ROLE", "STATUS", "MBOX", "STATE"]
-        .iter()
-        .map(|h| {
-            Cell::from(*h).style(
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD),
-            )
-        });
+    let header_cells = ["ID", "ROLE", "STATUS", "MBOX", "STATE"].iter().map(|h| {
+        Cell::from(*h).style(
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        )
+    });
     let header_row = Row::new(header_cells).height(1);
 
     let rows: Vec<Row> = app
@@ -331,8 +424,7 @@ fn draw(f: &mut Frame, app: &mut TuiApp) {
                 } else {
                     Style::default().fg(Color::DarkGray)
                 }),
-                Cell::from(n.state_summary.clone())
-                    .style(Style::default().fg(Color::DarkGray)),
+                Cell::from(n.state_summary.clone()).style(Style::default().fg(Color::DarkGray)),
             ])
         })
         .collect();
@@ -364,12 +456,16 @@ fn draw(f: &mut Frame, app: &mut TuiApp) {
         let mut timeline_lines: Vec<Line> = Vec::new();
 
         if let Some(summary) = app.history.get(app.history_offset) {
-            timeline_lines.push(Line::from(vec![
-                Span::styled(
-                    format!("epoch: {:04}  ({} cells ran)", summary.epoch, summary.cells.len()),
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            timeline_lines.push(Line::from(vec![Span::styled(
+                format!(
+                    "epoch: {:04}  ({} cells ran)",
+                    summary.epoch,
+                    summary.cells.len()
                 ),
-            ]));
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )]));
             timeline_lines.push(Line::from(""));
             for rec in &summary.cells {
                 let status_color = if rec.status.contains("success") || rec.status == "ok" {
@@ -406,7 +502,12 @@ fn draw(f: &mut Frame, app: &mut TuiApp) {
         )));
         for (idx, summary) in app.history.iter().take(10).enumerate() {
             let (bullet, style) = if idx == app.history_offset {
-                ("●", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+                (
+                    "●",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )
             } else {
                 ("○", Style::default().fg(Color::DarkGray))
             };
@@ -425,40 +526,103 @@ fn draw(f: &mut Frame, app: &mut TuiApp) {
         );
         f.render_widget(timeline, body[1]);
     } else {
-        // Log panel
-        let log_lines: Vec<Line> = app
-            .logs
-            .iter()
-            .take(40)
-            .map(|e| {
-                Line::from(vec![
-                    Span::styled(
-                        format!("ep:{:03} ", e.epoch),
-                        Style::default().fg(Color::Yellow),
-                    ),
-                    Span::styled(e.cell_short.clone(), Style::default().fg(Color::Cyan)),
-                    Span::styled(
-                        format!(" → {}", e.status),
+        match app.live_right {
+            LiveRightPanel::TickLog => {
+                let log_lines: Vec<Line> = app
+                    .logs
+                    .iter()
+                    .take(40)
+                    .map(|e| {
+                        Line::from(vec![
+                            Span::styled(
+                                format!("ep:{:03} ", e.epoch),
+                                Style::default().fg(Color::Yellow),
+                            ),
+                            Span::styled(e.cell_short.clone(), Style::default().fg(Color::Cyan)),
+                            Span::styled(
+                                format!(" → {}", e.status),
+                                Style::default().fg(Color::DarkGray),
+                            ),
+                        ])
+                    })
+                    .collect();
+                let log = Paragraph::new(log_lines).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" TICK LOG ")
+                        .border_style(Style::default().fg(Color::DarkGray))
+                        .title_style(Style::default().fg(Color::Cyan)),
+                );
+                f.render_widget(log, body[1]);
+            }
+            LiveRightPanel::ServerTicks => {
+                let mut lines: Vec<Line> = vec![Line::from(Span::styled(
+                    "tick_history (server)",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ))];
+                lines.push(Line::from(""));
+                if app.server_tick_lines.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "No server epochs yet — run a tick.",
                         Style::default().fg(Color::DarkGray),
-                    ),
-                ])
-            })
-            .collect();
-        let log = Paragraph::new(log_lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" TICK LOG ")
-                .border_style(Style::default().fg(Color::DarkGray))
-                .title_style(Style::default().fg(Color::Cyan)),
-        );
-        f.render_widget(log, body[1]);
+                    )));
+                } else {
+                    for s in app.server_tick_lines.iter().rev() {
+                        lines.push(Line::from(Span::styled(
+                            s.clone(),
+                            Style::default().fg(Color::White),
+                        )));
+                    }
+                }
+                let blk = Paragraph::new(lines).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" SERVER TICK-HISTORY ")
+                        .border_style(Style::default().fg(Color::DarkGray))
+                        .title_style(Style::default().fg(Color::Cyan)),
+                );
+                f.render_widget(blk, body[1]);
+            }
+            LiveRightPanel::Mailbox => {
+                let mut lines: Vec<Line> = vec![Line::from(Span::styled(
+                    "mailbox snapshot (peek)",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ))];
+                lines.push(Line::from(""));
+                if app.mailbox_lines.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "Press Tab twice or ↑↓ after Tab to refresh.",
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                } else {
+                    for s in &app.mailbox_lines {
+                        lines.push(Line::from(Span::styled(
+                            s.clone(),
+                            Style::default().fg(Color::White),
+                        )));
+                    }
+                }
+                let blk = Paragraph::new(lines).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" MAILBOX ")
+                        .border_style(Style::default().fg(Color::DarkGray))
+                        .title_style(Style::default().fg(Color::Cyan)),
+                );
+                f.render_widget(blk, body[1]);
+            }
+        }
     }
 
     // Footer
     let footer_text = if app.view_mode == ViewMode::History {
         "  [←][→] Navigate epochs   [Space] Back to Live   [↑↓] Select cell   [Q]/[Esc] Quit"
     } else {
-        "  [T]/[Enter] Tick   [A] Auto   [+]/[-] Speed   [↑↓] Select   [Space] History   [Q]/[Esc] Quit"
+        "  [T]/[Enter] Tick   [A] Auto   [+] / [-] Speed   [Tab] Cycle right panel   [↑↓] Cells   [Space] History   [Q]/[Esc] Quit"
     };
     let footer = Paragraph::new(footer_text)
         .style(Style::default().fg(Color::DarkGray))
@@ -500,19 +664,17 @@ async fn main() -> Result<()> {
         epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
-        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
+        scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
 
     let cell_types = vec![
         topology::CellType {
-            name: "counter",
             wasm: counter_wasm(),
             role: azulejos_core::graph::NodeRole::Worker,
         },
         topology::CellType {
-            name: "logger",
             wasm: logger_wasm(),
             role: azulejos_core::graph::NodeRole::Gateway,
         },
@@ -533,10 +695,16 @@ async fn main() -> Result<()> {
         logs: vec![LogEntry {
             epoch: 0,
             cell_short: "READY".to_string(),
-            status: format!("{} ({} nodes)", info.description, info.node_count),
+            status: format!(
+                "{} ({} nodes, {} edges)",
+                info.description, info.node_count, info.edge_count
+            ),
         }],
         history: vec![],
         view_mode: ViewMode::Live,
+        live_right: LiveRightPanel::TickLog,
+        server_tick_lines: vec![],
+        mailbox_lines: vec![],
         history_offset: 0,
         epoch: 0,
         table_state: TableState::default(),
@@ -604,6 +772,18 @@ async fn run_loop(
                     KeyCode::Char('-') => {
                         tui.tick_speed = tui.tick_speed.saturating_sub(1).max(1);
                     }
+                    KeyCode::Tab => {
+                        if tui.view_mode == ViewMode::Live {
+                            tui.live_right = match tui.live_right {
+                                LiveRightPanel::TickLog => LiveRightPanel::ServerTicks,
+                                LiveRightPanel::ServerTicks => LiveRightPanel::Mailbox,
+                                LiveRightPanel::Mailbox => LiveRightPanel::TickLog,
+                            };
+                            if tui.live_right == LiveRightPanel::Mailbox {
+                                tui.refresh_mailbox_for_selection().await;
+                            }
+                        }
+                    }
                     // History mode toggle
                     KeyCode::Char(' ') | KeyCode::Char('v') => {
                         if tui.view_mode == ViewMode::History {
@@ -640,6 +820,11 @@ async fn run_loop(
                             .map(|i| (i + 1).min(tui.nodes.len().saturating_sub(1)))
                             .unwrap_or(0);
                         tui.table_state.select(Some(i));
+                        if tui.view_mode == ViewMode::Live
+                            && tui.live_right == LiveRightPanel::Mailbox
+                        {
+                            tui.refresh_mailbox_for_selection().await;
+                        }
                     }
                     KeyCode::Up => {
                         let i = tui
@@ -648,6 +833,11 @@ async fn run_loop(
                             .map(|i| i.saturating_sub(1))
                             .unwrap_or(0);
                         tui.table_state.select(Some(i));
+                        if tui.view_mode == ViewMode::Live
+                            && tui.live_right == LiveRightPanel::Mailbox
+                        {
+                            tui.refresh_mailbox_for_selection().await;
+                        }
                     }
                     _ => {}
                 }
@@ -655,7 +845,12 @@ async fn run_loop(
         }
 
         // Refresh nodes when epoch has advanced (e.g. after a tick)
-        if tui.epoch < tui.app_state.epoch.load(std::sync::atomic::Ordering::SeqCst) {
+        if tui.epoch
+            < tui
+                .app_state
+                .epoch
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
             tui.refresh_nodes().await;
         }
     }

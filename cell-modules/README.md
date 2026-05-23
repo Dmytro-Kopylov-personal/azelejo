@@ -35,6 +35,8 @@ let wasm = wat::parse_file("cell-modules/counter.wat")?;
 
 ### Rust module
 
+`counter-rs` is a standalone crate (not in the root `cargo` workspace). Build from its directory:
+
 ```sh
 cd counter-rs
 rustup target add wasm32-unknown-unknown

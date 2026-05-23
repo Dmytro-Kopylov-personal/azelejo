@@ -69,7 +69,12 @@ async fn test_sqlite_state_commit_increments_revision() {
     let cell_id = CellId::new();
 
     let new_rev = store
-        .commit(&cell_id, set_patch("k", StateValue::Int(1)), 0, TransitionId::new())
+        .commit(
+            &cell_id,
+            set_patch("k", StateValue::Int(1)),
+            0,
+            TransitionId::new(),
+        )
         .await
         .unwrap();
 
@@ -114,18 +119,34 @@ async fn test_sqlite_state_occ_conflict_returns_error() {
 
     // First commit succeeds, revision advances to 1.
     store
-        .commit(&cell_id, set_patch("k", StateValue::Int(1)), 0, TransitionId::new())
+        .commit(
+            &cell_id,
+            set_patch("k", StateValue::Int(1)),
+            0,
+            TransitionId::new(),
+        )
         .await
         .unwrap();
 
     // Second commit with the same expected_revision must fail.
     let err = store
-        .commit(&cell_id, set_patch("k", StateValue::Int(2)), 0, TransitionId::new())
+        .commit(
+            &cell_id,
+            set_patch("k", StateValue::Int(2)),
+            0,
+            TransitionId::new(),
+        )
         .await
         .unwrap_err();
 
     assert!(
-        matches!(err, AzulejosError::RevisionConflict { expected: 0, actual: 1 }),
+        matches!(
+            err,
+            AzulejosError::RevisionConflict {
+                expected: 0,
+                actual: 1
+            }
+        ),
         "expected RevisionConflict {{ expected: 0, actual: 1 }}, got: {err:?}"
     );
 }
@@ -278,5 +299,8 @@ async fn test_sqlite_state_delete_op_removes_key() {
 
     let state = store.load(&cell_id).await.unwrap();
 
-    assert!(!state.data.contains_key("x"), "key 'x' should have been deleted");
+    assert!(
+        !state.data.contains_key("x"),
+        "key 'x' should have been deleted"
+    );
 }

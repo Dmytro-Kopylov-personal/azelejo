@@ -1,0 +1,36 @@
+[package]
+name = "azulejos-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Model Context Protocol (stdio) server for Azulejos sandbox sessions — cells, modules, invoke, tick, snapshots."
+
+[[bin]]
+name = "azulejos-mcp"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+azulejos-core.workspace = true
+control-plane.workspace = true
+audit.workspace = true
+graph.workspace = true
+messaging.workspace = true
+policy.workspace = true
+runtime.workspace = true
+state-store.workspace = true
+
+http-body-util = "0.1"
+tower = { workspace = true, features = ["util"] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+anyhow.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+base64.workspace = true
+rusqlite.workspace = true
+fs4.workspace = true

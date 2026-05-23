@@ -3,9 +3,9 @@
 //! Each test drives the full axum Router via `tower::ServiceExt::oneshot`.
 //! All tests are isolated with their own `:memory:` SQLite database.
 
+use audit::sqlite::SqliteAuditLog;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use audit::sqlite::SqliteAuditLog;
 use azulejos_core::{CreateCellRequest, ModuleId, NodeRole, Policy};
 use control_plane::{router, state::AppState};
 use graph::store::SqlitePetgraphStore;
@@ -49,8 +49,8 @@ fn make_app_with_db(db_path: &str) -> axum::Router {
         epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
-        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
+        scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
     router::build(state)
@@ -213,9 +213,16 @@ async fn test_publish_message_permitted_edge() {
 
     let (status, body) = post_message(&app, &cell_a, &cell_b, "ch-test").await;
 
-    assert_eq!(status, StatusCode::CREATED, "expected 201 for permitted route: {body}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "expected 201 for permitted route: {body}"
+    );
     let message_id = body["message_id"].as_str().unwrap_or("");
-    assert!(!message_id.is_empty(), "message_id must be non-empty: {body}");
+    assert!(
+        !message_id.is_empty(),
+        "message_id must be non-empty: {body}"
+    );
 }
 
 /// POST /messages with no edge between sender and receiver returns 403.
@@ -227,7 +234,11 @@ async fn test_publish_message_denied_no_edge() {
 
     let (status, body) = post_message(&app, &cell_a, &cell_b, "ch-test").await;
 
-    assert_eq!(status, StatusCode::FORBIDDEN, "expected 403 with no edge: {body}");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "expected 403 with no edge: {body}"
+    );
 }
 
 /// POST /messages on a channel not listed in the edge returns 403.
@@ -236,8 +247,7 @@ async fn test_publish_message_denied_wrong_channel() {
     let app = make_app_with_db(":memory:");
     let (cell_a, cell_b) = create_two_cells(&app).await;
 
-    let (s, _) =
-        post_edge_custom(&app, &cell_a, &cell_b, &["ch-allowed"], "Unidirectional").await;
+    let (s, _) = post_edge_custom(&app, &cell_a, &cell_b, &["ch-allowed"], "Unidirectional").await;
     assert_eq!(s, StatusCode::CREATED, "edge creation must succeed");
 
     let (status, body) = post_message(&app, &cell_a, &cell_b, "ch-denied").await;
@@ -255,8 +265,7 @@ async fn test_publish_message_denied_reverse_direction() {
     let app = make_app_with_db(":memory:");
     let (cell_a, cell_b) = create_two_cells(&app).await;
 
-    let (s, _) =
-        post_edge_custom(&app, &cell_a, &cell_b, &["ch-test"], "Unidirectional").await;
+    let (s, _) = post_edge_custom(&app, &cell_a, &cell_b, &["ch-test"], "Unidirectional").await;
     assert_eq!(s, StatusCode::CREATED, "edge creation must succeed");
 
     let (status, body) = post_message(&app, &cell_b, &cell_a, "ch-test").await;
@@ -292,8 +301,7 @@ async fn test_get_mailbox_shows_queued_message() {
     let app = make_app_with_db(":memory:");
     let (cell_a, cell_b) = create_two_cells(&app).await;
 
-    let (s, _) =
-        post_edge_custom(&app, &cell_a, &cell_b, &["ch-test"], "Unidirectional").await;
+    let (s, _) = post_edge_custom(&app, &cell_a, &cell_b, &["ch-test"], "Unidirectional").await;
     assert_eq!(s, StatusCode::CREATED, "edge creation must succeed");
 
     let (s, _) = post_message(&app, &cell_a, &cell_b, "ch-test").await;
@@ -306,9 +314,21 @@ async fn test_get_mailbox_shows_queued_message() {
     assert_eq!(arr.len(), 1, "mailbox must contain 1 message: {body}");
 
     let msg = &arr[0];
-    assert_eq!(msg["from"].as_str().unwrap(), cell_a, "from field mismatch: {body}");
-    assert_eq!(msg["to"].as_str().unwrap(), cell_b, "to field mismatch: {body}");
-    assert_eq!(msg["channel_id"].as_str().unwrap(), "ch-test", "channel_id mismatch: {body}");
+    assert_eq!(
+        msg["from"].as_str().unwrap(),
+        cell_a,
+        "from field mismatch: {body}"
+    );
+    assert_eq!(
+        msg["to"].as_str().unwrap(),
+        cell_b,
+        "to field mismatch: {body}"
+    );
+    assert_eq!(
+        msg["channel_id"].as_str().unwrap(),
+        "ch-test",
+        "channel_id mismatch: {body}"
+    );
 }
 
 /// GET /cells/:id/mailbox is a snapshot — calling it twice does not pop the message.
@@ -317,8 +337,7 @@ async fn test_mailbox_snapshot_does_not_consume() {
     let app = make_app_with_db(":memory:");
     let (cell_a, cell_b) = create_two_cells(&app).await;
 
-    let (s, _) =
-        post_edge_custom(&app, &cell_a, &cell_b, &["ch-snap"], "Unidirectional").await;
+    let (s, _) = post_edge_custom(&app, &cell_a, &cell_b, &["ch-snap"], "Unidirectional").await;
     assert_eq!(s, StatusCode::CREATED, "edge creation must succeed");
 
     let (s, _) = post_message(&app, &cell_a, &cell_b, "ch-snap").await;
@@ -344,15 +363,22 @@ async fn test_publish_message_bidirectional_both_directions() {
     let app = make_app_with_db(":memory:");
     let (cell_a, cell_b) = create_two_cells(&app).await;
 
-    let (s, _) =
-        post_edge_custom(&app, &cell_a, &cell_b, &["ch-bidir"], "Bidirectional").await;
+    let (s, _) = post_edge_custom(&app, &cell_a, &cell_b, &["ch-bidir"], "Bidirectional").await;
     assert_eq!(s, StatusCode::CREATED, "edge creation must succeed");
 
     let (status_ab, body_ab) = post_message(&app, &cell_a, &cell_b, "ch-bidir").await;
-    assert_eq!(status_ab, StatusCode::CREATED, "A→B must succeed: {body_ab}");
+    assert_eq!(
+        status_ab,
+        StatusCode::CREATED,
+        "A→B must succeed: {body_ab}"
+    );
 
     let (status_ba, body_ba) = post_message(&app, &cell_b, &cell_a, "ch-bidir").await;
-    assert_eq!(status_ba, StatusCode::CREATED, "B→A must succeed on Bidirectional edge: {body_ba}");
+    assert_eq!(
+        status_ba,
+        StatusCode::CREATED,
+        "B→A must succeed on Bidirectional edge: {body_ba}"
+    );
 }
 
 /// GET /cells/not-a-uuid/mailbox returns 400 (invalid UUID path param).
@@ -360,7 +386,11 @@ async fn test_publish_message_bidirectional_both_directions() {
 async fn test_get_mailbox_invalid_cell_id_returns_400() {
     let app = make_app_with_db(":memory:");
     let (status, body) = get_mailbox(&app, "not-a-uuid").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 for invalid cell id: {body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "expected 400 for invalid cell id: {body}"
+    );
 }
 
 /// Denial responses include the expected JSON error body.
@@ -396,5 +426,8 @@ async fn test_get_mailbox_message_id_matches_publish_response() {
     let arr = mailbox_body.as_array().unwrap();
     assert_eq!(arr.len(), 1);
     let mailbox_id = arr[0]["message_id"].as_str().unwrap();
-    assert_eq!(mailbox_id, published_id, "message_id in mailbox must match publish response");
+    assert_eq!(
+        mailbox_id, published_id,
+        "message_id in mailbox must match publish response"
+    );
 }

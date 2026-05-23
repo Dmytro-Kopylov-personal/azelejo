@@ -42,9 +42,7 @@ pub async fn add_edge(
 }
 
 /// `GET /graph/edges`
-pub async fn list_edges(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<Vec<Edge>>, ApiError> {
+pub async fn list_edges(State(state): State<Arc<AppState>>) -> Result<Json<Vec<Edge>>, ApiError> {
     let edges = state.graph.list_edges().await.map_err(ApiError::from)?;
     Ok(Json(edges))
 }

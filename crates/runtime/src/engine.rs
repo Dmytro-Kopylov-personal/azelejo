@@ -2,8 +2,7 @@ use azulejos_core::error::{AzulejosError, Result};
 use azulejos_core::ids::{ModuleId, TransitionId};
 use azulejos_core::state::{PatchOp, StatePatch, StateValue};
 use azulejos_core::transition::{
-    LogEntry, LogLevel, TransitionInput, TransitionResult, TransitionStatus,
-    LimitKind,
+    LimitKind, LogEntry, LogLevel, TransitionInput, TransitionResult, TransitionStatus,
 };
 use base64::Engine as _;
 use chrono::Utc;
@@ -72,9 +71,7 @@ enum ExecOutcome {
         emitted: Vec<WasmMessageOut>,
     },
     /// WASM trapped or the host detected a limit was exceeded.
-    Limited {
-        status: TransitionStatus,
-    },
+    Limited { status: TransitionStatus },
     /// Host-level error (bad module bytes, missing export, etc.).
     HostError(String),
 }
@@ -144,13 +141,14 @@ impl crate::WasmRuntime for WasmtimeEngine {
             tick_epoch,
             messages: wasm_messages,
         };
-        let input_json = serde_json::to_vec(&wasm_input)
-            .map_err(|e| AzulejosError::Serialization(e))?;
+        let input_json = serde_json::to_vec(&wasm_input).map_err(AzulejosError::Serialization)?;
 
         // Get or compile module (check cache first, compile in spawn_blocking if missing)
         let module_id = ModuleId::from_wasm_bytes(wasm);
         let cached = {
-            let cache = self.module_cache.lock()
+            let cache = self
+                .module_cache
+                .lock()
                 .map_err(|_| AzulejosError::Internal("module cache lock poisoned".into()))?;
             cache.get(&module_id).cloned()
         };
@@ -172,9 +170,12 @@ impl crate::WasmRuntime for WasmtimeEngine {
 
             let m = Arc::new(compiled);
             // Re-check cache in case another task compiled concurrently
-            let mut cache = cache_ref.lock()
+            let mut cache = cache_ref
+                .lock()
                 .map_err(|_| AzulejosError::Internal("module cache lock poisoned".into()))?;
-            cache.entry(module_id_clone).or_insert_with(|| Arc::clone(&m));
+            cache
+                .entry(module_id_clone)
+                .or_insert_with(|| Arc::clone(&m));
             m
         };
 
@@ -182,7 +183,13 @@ impl crate::WasmRuntime for WasmtimeEngine {
         let engine_clone = self.engine.clone();
         let memory_limit_bytes = input.policy.memory_limit_bytes;
         let exec_future = tokio::task::spawn_blocking(move || {
-            run_in_wasm(engine_clone, module, input_json, fuel_limit, memory_limit_bytes)
+            run_in_wasm(
+                engine_clone,
+                module,
+                input_json,
+                fuel_limit,
+                memory_limit_bytes,
+            )
         });
 
         let join_result = tokio::time::timeout(time_limit, exec_future).await;
@@ -191,7 +198,9 @@ impl crate::WasmRuntime for WasmtimeEngine {
 
         let outcome = match join_result {
             Err(_elapsed) => ExecOutcome::Limited {
-                status: TransitionStatus::LimitExceeded { limit: LimitKind::Time },
+                status: TransitionStatus::LimitExceeded {
+                    limit: LimitKind::Time,
+                },
             },
             Ok(Err(join_err)) => {
                 ExecOutcome::HostError(format!("spawn_blocking panic: {join_err}"))
@@ -210,11 +219,14 @@ impl crate::WasmRuntime for WasmtimeEngine {
                         timestamp: Utc::now(),
                     })
                     .collect();
-                (StatePatch { ops }, log_entries, TransitionStatus::Ok, emitted)
+                (
+                    StatePatch { ops },
+                    log_entries,
+                    TransitionStatus::Ok,
+                    emitted,
+                )
             }
-            ExecOutcome::Limited { status } => {
-                (StatePatch::empty(), vec![], status, vec![])
-            }
+            ExecOutcome::Limited { status } => (StatePatch::empty(), vec![], status, vec![]),
             ExecOutcome::HostError(msg) => {
                 return Err(AzulejosError::Wasm(msg));
             }
@@ -230,7 +242,9 @@ impl crate::WasmRuntime for WasmtimeEngine {
             .filter_map(|m| {
                 // Parse destination cell UUID — skip malformed entries rather than failing.
                 let to_uuid = uuid::Uuid::parse_str(&m.to).ok()?;
-                let payload = base64::engine::general_purpose::STANDARD.decode(&m.payload).ok()?;
+                let payload = base64::engine::general_purpose::STANDARD
+                    .decode(&m.payload)
+                    .ok()?;
                 Some(azulejos_core::message::Message {
                     id: azulejos_core::ids::MessageId::new(),
                     channel_id: azulejos_core::ids::ChannelId(m.channel),
@@ -300,7 +314,12 @@ fn run_in_wasm(
     memory_limit_bytes: u64,
 ) -> ExecOutcome {
     // Enforce memory limit via wasmtime ResourceLimiter.
-    let mut store = wasmtime::Store::new(&engine, MemoryLimiter { limit_bytes: memory_limit_bytes as usize });
+    let mut store = wasmtime::Store::new(
+        &engine,
+        MemoryLimiter {
+            limit_bytes: memory_limit_bytes as usize,
+        },
+    );
     store.limiter(|state| state as &mut dyn wasmtime::ResourceLimiter);
     if let Err(e) = store.set_fuel(fuel_limit) {
         return ExecOutcome::HostError(format!("set_fuel failed: {e}"));
@@ -347,7 +366,7 @@ fn run_in_wasm(
     let out_len = (packed_result as u64 & 0xFFFF_FFFF) as usize;
 
     // Cap output size before allocating — an adversarial module could return a huge length.
-    const MAX_WASM_OUTPUT_BYTES: usize = 1 * 1024 * 1024; // 1 MiB
+    const MAX_WASM_OUTPUT_BYTES: usize = 1024 * 1024; // 1 MiB
     if out_len > MAX_WASM_OUTPUT_BYTES {
         return ExecOutcome::HostError(format!(
             "WASM output length {out_len} exceeds {MAX_WASM_OUTPUT_BYTES}-byte limit"
@@ -377,13 +396,18 @@ fn run_in_wasm(
 /// across wasmtime version upgrades.
 fn classify_wasm_error(e: anyhow::Error) -> ExecOutcome {
     use wasmtime::Trap;
-    let status = if e.downcast_ref::<Trap>()
+    let status = if e
+        .downcast_ref::<Trap>()
         .map(|t| *t == Trap::OutOfFuel)
         .unwrap_or(false)
     {
-        TransitionStatus::LimitExceeded { limit: LimitKind::Fuel }
+        TransitionStatus::LimitExceeded {
+            limit: LimitKind::Fuel,
+        }
     } else {
-        TransitionStatus::Panicked { trap: e.to_string() }
+        TransitionStatus::Panicked {
+            trap: e.to_string(),
+        }
     };
     ExecOutcome::Limited { status }
 }

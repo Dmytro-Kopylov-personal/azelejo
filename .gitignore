@@ -1,1 +1,13 @@
-/target
+/target/
+**/*.rs.bk
+.DS_Store
+
+# Local SQLite / MCP artifacts (optional durable sandboxes and audit logs)
+*.db
+*.db-wal
+*.db-shm
+*.sandbox.lock
+
+# Editor
+.idea/
+.vscode/

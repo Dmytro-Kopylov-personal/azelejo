@@ -4,9 +4,9 @@
 //! Each test drives the full axum Router via `tower::ServiceExt::oneshot`.
 //! All tests are isolated with their own `:memory:` SQLite database.
 
+use audit::sqlite::SqliteAuditLog;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use audit::sqlite::SqliteAuditLog;
 use azulejos_core::Policy;
 use control_plane::{router, state::AppState};
 use graph::store::SqlitePetgraphStore;
@@ -55,8 +55,8 @@ fn make_app() -> axum::Router {
         epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
-        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
+        scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
     router::build(state)
@@ -141,7 +141,11 @@ async fn take_snapshot(app: &axum::Router) -> serde_json::Value {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED, "take_snapshot must return 201");
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "take_snapshot must return 201"
+    );
     collect_json(resp.into_body()).await
 }
 
@@ -180,6 +184,23 @@ async fn restore_snapshot(app: &axum::Router, id: &str) -> (StatusCode, serde_js
     (status, body)
 }
 
+async fn fork_snapshot(app: &axum::Router, id: &str) -> (StatusCode, serde_json::Value) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/snapshots/{id}/fork"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = collect_json(resp.into_body()).await;
+    (status, body)
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 /// Taking a snapshot on an empty runtime succeeds and returns valid metadata.
@@ -189,9 +210,20 @@ async fn test_snapshot_take_empty_runtime() {
     let meta = take_snapshot(&app).await;
 
     assert!(meta["id"].is_string(), "id must be a UUID string");
-    assert_eq!(meta["epoch"].as_u64().unwrap(), 0, "epoch must be 0 before any tick");
-    assert_eq!(meta["cell_count"].as_u64().unwrap(), 0, "no cells registered yet");
-    assert!(meta["taken_at"].is_string(), "taken_at must be a timestamp string");
+    assert_eq!(
+        meta["epoch"].as_u64().unwrap(),
+        0,
+        "epoch must be 0 before any tick"
+    );
+    assert_eq!(
+        meta["cell_count"].as_u64().unwrap(),
+        0,
+        "no cells registered yet"
+    );
+    assert!(
+        meta["taken_at"].is_string(),
+        "taken_at must be a timestamp string"
+    );
 }
 
 /// Taking a snapshot after registering cells reflects the cell count.
@@ -236,7 +268,10 @@ async fn test_list_snapshots_contains_taken() {
     let list = list_snapshots(&app).await;
     let arr = list.as_array().unwrap();
     assert_eq!(arr.len(), 1, "list must contain exactly 1 snapshot");
-    assert_eq!(&arr[0]["id"], snapshot_id, "listed snapshot id must match taken id");
+    assert_eq!(
+        &arr[0]["id"], snapshot_id,
+        "listed snapshot id must match taken id"
+    );
 }
 
 /// Multiple snapshots are all listed, newest first.
@@ -251,8 +286,14 @@ async fn test_list_snapshots_ordered_newest_first() {
     let arr = list.as_array().unwrap();
     assert_eq!(arr.len(), 2);
     // Newest (meta2, taken after a tick) should appear first.
-    assert_eq!(&arr[0]["id"], &meta2["id"], "most recent snapshot must be first");
-    assert_eq!(&arr[1]["id"], &meta1["id"], "oldest snapshot must be second");
+    assert_eq!(
+        &arr[0]["id"], &meta2["id"],
+        "most recent snapshot must be first"
+    );
+    assert_eq!(
+        &arr[1]["id"], &meta1["id"],
+        "oldest snapshot must be second"
+    );
 }
 
 /// `GET /snapshots/:id` retrieves the full snapshot payload.
@@ -406,4 +447,29 @@ async fn test_restore_returns_correct_meta() {
     assert_eq!(restore_meta["id"], meta["id"]);
     assert_eq!(restore_meta["epoch"], meta["epoch"]);
     assert_eq!(restore_meta["cell_count"], meta["cell_count"]);
+}
+
+/// `POST /snapshots/:id/fork` creates an independent checkpoint with identical payload fields.
+#[tokio::test]
+async fn test_fork_snapshot_new_id_same_epoch_payload() {
+    let app = make_app();
+    let meta = take_snapshot(&app).await;
+    let id_uuid = meta["id"].as_str().unwrap();
+
+    let (status, fork_meta) = fork_snapshot(&app, id_uuid).await;
+    assert_eq!(status, StatusCode::CREATED, "{fork_meta}");
+    assert_ne!(
+        fork_meta["id"], meta["id"],
+        "fork must have a fresh snapshot ID"
+    );
+    assert_eq!(fork_meta["epoch"], meta["epoch"]);
+    assert_eq!(fork_meta["cell_count"], meta["cell_count"]);
+
+    let list = list_snapshots(&app).await;
+    let arr = list.as_array().unwrap();
+    assert!(
+        arr.len() >= 2,
+        "list should contain parent and fork, got {}",
+        arr.len()
+    );
 }

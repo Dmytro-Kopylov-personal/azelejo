@@ -68,9 +68,7 @@ impl crate::MessagingLayer for InProcessMessaging {
             .write()
             .map_err(|e| AzulejosError::Internal(format!("mailbox lock poisoned: {e}")))?;
 
-        let msg = mailboxes
-            .get_mut(cell_id)
-            .and_then(|q| q.pop_front());
+        let msg = mailboxes.get_mut(cell_id).and_then(|q| q.pop_front());
 
         debug!(cell_id = %cell_id, found = msg.is_some(), "consume from mailbox");
         Ok(msg)
@@ -114,9 +112,7 @@ impl crate::MessagingLayer for InProcessMessaging {
         Ok(mailboxes.get(cell_id).map(|q| q.len()).unwrap_or(0))
     }
 
-    async fn dump_all_mailboxes(
-        &self,
-    ) -> Result<std::collections::HashMap<CellId, Vec<Message>>> {
+    async fn dump_all_mailboxes(&self) -> Result<std::collections::HashMap<CellId, Vec<Message>>> {
         let mailboxes = self
             .mailboxes
             .read()

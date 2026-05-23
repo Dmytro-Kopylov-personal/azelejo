@@ -4,9 +4,9 @@
 //! structure, restrictive variant diff, and same-policy no-diff.
 //! Each test uses an isolated `:memory:` SQLite database via `make_app()`.
 
+use audit::sqlite::SqliteAuditLog;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use audit::sqlite::SqliteAuditLog;
 use azulejos_core::Policy;
 use control_plane::{router, state::AppState};
 use graph::store::SqlitePetgraphStore;
@@ -55,8 +55,8 @@ fn make_app() -> axum::Router {
         epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
-        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
+        scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
     router::build(state)
@@ -163,7 +163,11 @@ async fn test_simulate_invalid_cell_id() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::NOT_FOUND, "unknown cell_id must return 404");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "unknown cell_id must return 404"
+    );
 }
 
 /// POST /simulate with steps=0 must return 400.
@@ -183,7 +187,11 @@ async fn test_simulate_steps_zero_rejected() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::BAD_REQUEST, "steps=0 must be rejected with 400");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "steps=0 must be rejected with 400"
+    );
 }
 
 /// POST /simulate with steps=11 (exceeds MAX_SIMULATE_STEPS=10) must return 400.
@@ -203,7 +211,11 @@ async fn test_simulate_steps_too_many_rejected() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::BAD_REQUEST, "steps=11 must be rejected with 400");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "steps=11 must be rejected with 400"
+    );
 }
 
 /// POST /simulate with a valid cell and same policy returns 200 with all expected fields.
@@ -227,14 +239,29 @@ async fn test_simulate_returns_valid_response() {
 
     assert!(resp["cell_id"].is_string(), "cell_id must be a string");
     assert!(resp["steps"].is_number(), "steps must be a number");
-    assert!(resp["baseline_status"].is_string(), "baseline_status must be a string");
-    assert!(resp["variant_status"].is_string(), "variant_status must be a string");
+    assert!(
+        resp["baseline_status"].is_string(),
+        "baseline_status must be a string"
+    );
+    assert!(
+        resp["variant_status"].is_string(),
+        "variant_status must be a string"
+    );
     assert!(resp["diff"].is_object(), "diff must be an object");
 
     let diff = &resp["diff"];
-    assert!(diff["dropped_in_variant"].is_array(), "dropped_in_variant must be an array");
-    assert!(diff["dropped_in_baseline"].is_array(), "dropped_in_baseline must be an array");
-    assert!(diff["status_differs"].is_boolean(), "status_differs must be a boolean");
+    assert!(
+        diff["dropped_in_variant"].is_array(),
+        "dropped_in_variant must be an array"
+    );
+    assert!(
+        diff["dropped_in_baseline"].is_array(),
+        "dropped_in_baseline must be an array"
+    );
+    assert!(
+        diff["status_differs"].is_boolean(),
+        "status_differs must be a boolean"
+    );
 
     // Same policy → no diff expected.
     assert_eq!(
@@ -247,7 +274,10 @@ async fn test_simulate_returns_valid_response() {
         0,
         "same policy: dropped_in_baseline must be empty"
     );
-    assert!(!diff["status_differs"].as_bool().unwrap(), "same policy: status_differs must be false");
+    assert!(
+        !diff["status_differs"].as_bool().unwrap(),
+        "same policy: status_differs must be false"
+    );
 }
 
 /// Variant policy with state_permissions=None blocks writes that baseline allows;

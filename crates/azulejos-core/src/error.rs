@@ -47,6 +47,10 @@ pub enum AzulejosError {
     #[error("wasm error: {0}")]
     Wasm(String),
 
+    /// Module violates the replay/determinism contract (upload-time validation).
+    #[error("determinism contract: {0}")]
+    DeterminismContract(String),
+
     #[error("internal error: {0}")]
     Internal(String),
 }

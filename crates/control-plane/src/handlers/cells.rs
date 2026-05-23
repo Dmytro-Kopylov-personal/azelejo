@@ -8,8 +8,10 @@ use azulejos_core::cell::{Cell, CellStatus, CellSummary, CreateCellRequest};
 use azulejos_core::ids::{CellId, ContentDigest, TraceId, TransitionId};
 use azulejos_core::policy::{Policy, PolicySpec};
 use azulejos_core::receipt::Receipt;
-use azulejos_core::state::StatePatch;
-use azulejos_core::transition::{ExecutionContext, InvocationPayload, TransitionInput, TransitionStatus};
+use azulejos_core::state::{CellState, StatePatch, StateRevision};
+use azulejos_core::transition::{
+    ExecutionContext, InvocationPayload, TransitionInput, TransitionStatus,
+};
 use base64::Engine as _;
 use chrono::Utc;
 use serde::Deserialize;
@@ -119,6 +121,48 @@ pub async fn get_cell(
     Ok(Json(cell))
 }
 
+/// `GET /cells/:id/state`
+///
+/// Returns the current cell state document (revision, digest, data). The cell must exist.
+pub async fn get_cell_state(
+    State(state): State<Arc<AppState>>,
+    Path(id_str): Path<String>,
+) -> Result<Json<CellState>, ApiError> {
+    let cell_id = parse_cell_id(&id_str)?;
+    state
+        .cell_registry
+        .get(&cell_id)
+        .await
+        .map_err(ApiError::from)?;
+    let st = state
+        .state_store
+        .load(&cell_id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(st))
+}
+
+/// `GET /cells/:id/state/history`
+///
+/// Returns persisted state revision history for the cell (empty when the store does not track revisions).
+pub async fn get_cell_state_history(
+    State(state): State<Arc<AppState>>,
+    Path(id_str): Path<String>,
+) -> Result<Json<Vec<StateRevision>>, ApiError> {
+    let cell_id = parse_cell_id(&id_str)?;
+    state
+        .cell_registry
+        .get(&cell_id)
+        .await
+        .map_err(ApiError::from)?;
+    let hist = state
+        .state_store
+        .history(&cell_id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(hist))
+}
+
 /// `POST /cells/:id/invoke`
 ///
 /// Executes a WASM transition for the given cell.
@@ -192,7 +236,9 @@ pub async fn invoke_cell(
         state: current_state,
         policy: cell.policy.clone(),
         messages: vec![],
-        invocation: Some(InvocationPayload { bytes: payload_bytes }),
+        invocation: Some(InvocationPayload {
+            bytes: payload_bytes,
+        }),
         tick: None,
         context: ExecutionContext {
             trace_id: TraceId::new(),
@@ -202,10 +248,7 @@ pub async fn invoke_cell(
     };
 
     // Execute WASM transition
-    let exec_result = state
-        .runtime
-        .execute(transition_input, &wasm_bytes)
-        .await;
+    let exec_result = state.runtime.execute(transition_input, &wasm_bytes).await;
 
     let mut result = exec_result.map_err(|e| {
         // Attempt to reset cell to Idle on host-level error; log if that also fails.
@@ -297,12 +340,23 @@ pub async fn suspend_cell(
     Path(id_str): Path<String>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let cell_id = parse_cell_id(&id_str)?;
-    let cell = state.cell_registry.get(&cell_id).await.map_err(ApiError::from)?;
+    let cell = state
+        .cell_registry
+        .get(&cell_id)
+        .await
+        .map_err(ApiError::from)?;
     if matches!(cell.status, CellStatus::Terminated) {
         return Err(ApiError::conflict("cannot suspend a Terminated cell"));
     }
-    state.cell_registry.update_status(&cell_id, CellStatus::Suspended).await.map_err(ApiError::from)?;
-    Ok((StatusCode::OK, Json(json!({ "cell_id": id_str, "status": "Suspended" }))))
+    state
+        .cell_registry
+        .update_status(&cell_id, CellStatus::Suspended)
+        .await
+        .map_err(ApiError::from)?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "cell_id": id_str, "status": "Suspended" })),
+    ))
 }
 
 /// `POST /cells/:id/restart`
@@ -314,14 +368,31 @@ pub async fn restart_cell(
     Path(id_str): Path<String>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let cell_id = parse_cell_id(&id_str)?;
-    let cell = state.cell_registry.get(&cell_id).await.map_err(ApiError::from)?;
+    let cell = state
+        .cell_registry
+        .get(&cell_id)
+        .await
+        .map_err(ApiError::from)?;
     match cell.status {
-        CellStatus::Terminated => return Err(ApiError::conflict("cannot restart a Terminated cell")),
-        CellStatus::Running => return Err(ApiError::conflict("cell is Running — wait for it to become Idle")),
+        CellStatus::Terminated => {
+            return Err(ApiError::conflict("cannot restart a Terminated cell"))
+        }
+        CellStatus::Running => {
+            return Err(ApiError::conflict(
+                "cell is Running — wait for it to become Idle",
+            ))
+        }
         _ => {}
     }
-    state.cell_registry.update_status(&cell_id, CellStatus::Idle).await.map_err(ApiError::from)?;
-    Ok((StatusCode::OK, Json(json!({ "cell_id": id_str, "status": "Idle" }))))
+    state
+        .cell_registry
+        .update_status(&cell_id, CellStatus::Idle)
+        .await
+        .map_err(ApiError::from)?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "cell_id": id_str, "status": "Idle" })),
+    ))
 }
 
 /// `POST /cells/:id/terminate`
@@ -333,9 +404,20 @@ pub async fn terminate_cell(
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let cell_id = parse_cell_id(&id_str)?;
     // Verify cell exists
-    state.cell_registry.get(&cell_id).await.map_err(ApiError::from)?;
-    state.cell_registry.update_status(&cell_id, CellStatus::Terminated).await.map_err(ApiError::from)?;
-    Ok((StatusCode::OK, Json(json!({ "cell_id": id_str, "status": "Terminated" }))))
+    state
+        .cell_registry
+        .get(&cell_id)
+        .await
+        .map_err(ApiError::from)?;
+    state
+        .cell_registry
+        .update_status(&cell_id, CellStatus::Terminated)
+        .await
+        .map_err(ApiError::from)?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "cell_id": id_str, "status": "Terminated" })),
+    ))
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -348,7 +430,11 @@ pub async fn get_cell_policy(
     Path(id_str): Path<String>,
 ) -> Result<Json<Policy>, ApiError> {
     let cell_id = parse_cell_id(&id_str)?;
-    let cell = state.cell_registry.get(&cell_id).await.map_err(ApiError::from)?;
+    let cell = state
+        .cell_registry
+        .get(&cell_id)
+        .await
+        .map_err(ApiError::from)?;
     Ok(Json(cell.policy))
 }
 
@@ -364,7 +450,11 @@ pub async fn update_cell_policy(
 ) -> Result<Json<Policy>, ApiError> {
     let cell_id = parse_cell_id(&id_str)?;
     // Verify cell exists
-    state.cell_registry.get(&cell_id).await.map_err(ApiError::from)?;
+    state
+        .cell_registry
+        .get(&cell_id)
+        .await
+        .map_err(ApiError::from)?;
 
     let new_policy = Policy::new(spec)
         .map_err(|e| ApiError::bad_request(format!("invalid policy spec: {e}")))?;

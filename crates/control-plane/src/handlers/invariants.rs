@@ -6,12 +6,12 @@ use serde::Deserialize;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::handlers::ApiError;
+use crate::state::AppState;
 use azulejos_core::cell::CellStatus;
 use azulejos_core::simulation::{
     InvariantCheckResult, InvariantId, InvariantKind, InvariantViolation, RegisteredInvariant,
 };
-use crate::handlers::ApiError;
-use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
 pub struct CreateInvariantRequest {
@@ -41,9 +41,11 @@ pub async fn get_invariant(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<RegisteredInvariant>, ApiError> {
-    let iid = InvariantId::from_str(&id)
-        .map_err(|_| ApiError::bad_request("invalid invariant id"))?;
-    state.invariant_store.get(iid)
+    let iid =
+        InvariantId::from_str(&id).map_err(|_| ApiError::bad_request("invalid invariant id"))?;
+    state
+        .invariant_store
+        .get(iid)
         .map(Json)
         .ok_or_else(|| ApiError::not_found("invariant not found"))
 }
@@ -53,8 +55,8 @@ pub async fn delete_invariant(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let iid = InvariantId::from_str(&id)
-        .map_err(|_| ApiError::bad_request("invalid invariant id"))?;
+    let iid =
+        InvariantId::from_str(&id).map_err(|_| ApiError::bad_request("invalid invariant id"))?;
     if state.invariant_store.remove(iid) {
         Ok(axum::http::StatusCode::NO_CONTENT)
     } else {
@@ -69,9 +71,11 @@ pub async fn check_invariant(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<InvariantCheckResult>, ApiError> {
-    let iid = InvariantId::from_str(&id)
-        .map_err(|_| ApiError::bad_request("invalid invariant id"))?;
-    let invariant = state.invariant_store.get(iid)
+    let iid =
+        InvariantId::from_str(&id).map_err(|_| ApiError::bad_request("invalid invariant id"))?;
+    let invariant = state
+        .invariant_store
+        .get(iid)
         .ok_or_else(|| ApiError::not_found("invariant not found"))?;
 
     let violations = evaluate_invariant(&state, &invariant.kind).await?;
@@ -91,13 +95,18 @@ async fn evaluate_invariant(
     kind: &InvariantKind,
 ) -> Result<Vec<InvariantViolation>, ApiError> {
     match kind {
-        InvariantKind::NoDroppedMessages { cell_id, channel_id } => {
+        InvariantKind::NoDroppedMessages {
+            cell_id,
+            channel_id,
+        } => {
             let history = state.tick_history.lock().await;
             let mut violations = Vec::new();
             for record in history.all() {
                 for dropped in &record.dropped_messages {
-                    let cell_match = cell_id.as_ref().map_or(true, |cid| cid == &dropped.cell_id);
-                    let chan_match = channel_id.as_ref().map_or(true, |ch| ch == &dropped.channel_id);
+                    let cell_match = cell_id.as_ref().is_none_or(|cid| cid == &dropped.cell_id);
+                    let chan_match = channel_id
+                        .as_ref()
+                        .is_none_or(|ch| ch == &dropped.channel_id);
                     if cell_match && chan_match {
                         violations.push(InvariantViolation {
                             epoch: record.epoch,
@@ -112,12 +121,21 @@ async fn evaluate_invariant(
             Ok(violations)
         }
 
-        InvariantKind::StateKeyEquals { cell_id, key, expected_value } => {
-            let cell_state = state.state_store.load(cell_id).await
+        InvariantKind::StateKeyEquals {
+            cell_id,
+            key,
+            expected_value,
+        } => {
+            let cell_state = state
+                .state_store
+                .load(cell_id)
+                .await
                 .map_err(|e| ApiError::internal(e.to_string()))?;
 
             let epoch = state.epoch.load(std::sync::atomic::Ordering::SeqCst);
-            let actual = cell_state.data.get(key)
+            let actual = cell_state
+                .data
+                .get(key)
                 .map(|v| serde_json::to_value(v).unwrap_or(serde_json::Value::Null));
 
             if actual.as_ref() != Some(expected_value) {
@@ -134,14 +152,13 @@ async fn evaluate_invariant(
         }
 
         InvariantKind::CellNotTerminated { cell_id } => {
-            let cell = state.cell_registry.get(cell_id).await
-                .map_err(|e| {
-                    use azulejos_core::error::AzulejosError;
-                    match e {
-                        AzulejosError::CellNotFound(_) => ApiError::not_found("cell not found"),
-                        _ => ApiError::internal(e.to_string()),
-                    }
-                })?;
+            let cell = state.cell_registry.get(cell_id).await.map_err(|e| {
+                use azulejos_core::error::AzulejosError;
+                match e {
+                    AzulejosError::CellNotFound(_) => ApiError::not_found("cell not found"),
+                    _ => ApiError::internal(e.to_string()),
+                }
+            })?;
 
             let epoch = state.epoch.load(std::sync::atomic::Ordering::SeqCst);
             if cell.status == CellStatus::Terminated {

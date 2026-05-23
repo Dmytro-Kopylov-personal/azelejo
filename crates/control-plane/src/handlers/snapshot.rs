@@ -5,8 +5,8 @@ use axum::{
 };
 use azulejos_core::snapshot::{Snapshot, SnapshotId};
 use chrono::Utc;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use crate::handlers::ApiError;
 use crate::state::AppState;
@@ -29,10 +29,7 @@ pub async fn take_snapshot(
     State(state): State<Arc<AppState>>,
 ) -> Result<(StatusCode, Json<SnapshotMetaResponse>), ApiError> {
     // Hold the tick lock for the duration to get a consistent capture.
-    let _tick_guard = state
-        .tick_lock
-        .lock()
-        .await;
+    let _tick_guard = state.tick_lock.lock().await;
 
     let epoch = state.epoch.load(Ordering::SeqCst);
 
@@ -87,11 +84,7 @@ pub async fn take_snapshot(
 pub async fn list_snapshots(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<SnapshotMetaResponse>>, ApiError> {
-    let metas = state
-        .snapshot_store
-        .list()
-        .await
-        .map_err(ApiError::from)?;
+    let metas = state.snapshot_store.list().await.map_err(ApiError::from)?;
     Ok(Json(metas))
 }
 
@@ -129,10 +122,7 @@ pub async fn restore_snapshot(
     let id = parse_snapshot_id(&id_str)?;
 
     // Acquire tick lock first — no tick may execute during restore.
-    let _tick_guard = state
-        .tick_lock
-        .lock()
-        .await;
+    let _tick_guard = state.tick_lock.lock().await;
 
     let snapshot = state
         .snapshot_store
@@ -177,6 +167,37 @@ pub async fn restore_snapshot(
     );
 
     Ok(Json(meta))
+}
+
+/// `POST /snapshots/:id/fork`
+///
+/// Creates a **new** snapshot record that duplicates the frozen payload of an
+/// existing snapshot under a fresh ID and timestamp. Useful for branching
+/// checkpoints without mutating runtime state (contrast `restore`).
+///
+/// Does not acquire the tick lock — this is archive-only bookkeeping.
+pub async fn fork_snapshot(
+    State(state): State<Arc<AppState>>,
+    Path(id_str): Path<String>,
+) -> Result<(StatusCode, Json<SnapshotMetaResponse>), ApiError> {
+    let id = parse_snapshot_id(&id_str)?;
+    let mut forked = state
+        .snapshot_store
+        .get(&id)
+        .await
+        .map_err(ApiError::from)?;
+    forked.id = SnapshotId::new();
+    forked.taken_at = Utc::now();
+    let meta = forked.meta();
+    state
+        .snapshot_store
+        .save(forked)
+        .await
+        .map_err(ApiError::from)?;
+
+    tracing::info!(snapshot_id = %meta.id, parent = %id_str, epoch = meta.epoch, "snapshot fork created");
+
+    Ok((StatusCode::CREATED, Json(meta)))
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────

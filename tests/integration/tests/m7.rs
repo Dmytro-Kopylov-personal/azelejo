@@ -3,9 +3,9 @@
 //! Each test drives the full axum Router via `tower::ServiceExt::oneshot`.
 //! All tests are isolated with their own `:memory:` SQLite database.
 
+use audit::sqlite::SqliteAuditLog;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use audit::sqlite::SqliteAuditLog;
 use azulejos_core::{CreateCellRequest, ModuleId, NodeRole, Policy};
 use control_plane::{router, state::AppState};
 use graph::store::SqlitePetgraphStore;
@@ -49,8 +49,8 @@ fn make_app_with_db(db_path: &str) -> axum::Router {
         epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
-        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
+        scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
     router::build(state)
@@ -153,7 +153,10 @@ async fn setup_and_invoke(app: &axum::Router) -> (String, String, String) {
     let cell_id = setup_cell(app).await;
     let (s, b) = post_invoke(app, &cell_id).await;
     assert_eq!(s, StatusCode::OK, "invoke failed: {b}");
-    let transition_id = b["transition"]["transition_id"].as_str().unwrap().to_string();
+    let transition_id = b["transition"]["transition_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let trace_id = b["transition"]["trace_id"].as_str().unwrap().to_string();
     (cell_id, transition_id, trace_id)
 }
@@ -194,11 +197,17 @@ async fn test_get_transition_after_invoke() {
 async fn test_get_transition_not_found() {
     let app = make_app_with_db(":memory:");
 
-    let (status, body) =
-        get_json(&app, "/transitions/00000000-0000-0000-0000-000000000001").await;
+    let (status, body) = get_json(&app, "/transitions/00000000-0000-0000-0000-000000000001").await;
 
-    assert_eq!(status, StatusCode::NOT_FOUND, "expected 404 for unknown transition");
-    assert!(body["error"].is_string(), "body must contain 'error' field: {body}");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "expected 404 for unknown transition"
+    );
+    assert!(
+        body["error"].is_string(),
+        "body must contain 'error' field: {body}"
+    );
 }
 
 /// GET /transitions/:id returns 400 for a non-UUID path segment.
@@ -208,7 +217,11 @@ async fn test_get_transition_invalid_uuid() {
 
     let (status, _body) = get_json(&app, "/transitions/not-a-uuid").await;
 
-    assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 for invalid UUID");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "expected 400 for invalid UUID"
+    );
 }
 
 /// GET /transitions/:id/receipt returns 200 with all expected digest fields.
@@ -217,8 +230,7 @@ async fn test_get_receipt_after_invoke() {
     let app = make_app_with_db(":memory:");
     let (_cell_id, transition_id, _trace_id) = setup_and_invoke(&app).await;
 
-    let (status, body) =
-        get_json(&app, &format!("/transitions/{transition_id}/receipt")).await;
+    let (status, body) = get_json(&app, &format!("/transitions/{transition_id}/receipt")).await;
 
     assert_eq!(status, StatusCode::OK, "expected 200: {body}");
 
@@ -247,11 +259,21 @@ async fn test_get_receipt_after_invoke() {
 async fn test_get_receipt_not_found() {
     let app = make_app_with_db(":memory:");
 
-    let (status, body) =
-        get_json(&app, "/transitions/00000000-0000-0000-0000-000000000002/receipt").await;
+    let (status, body) = get_json(
+        &app,
+        "/transitions/00000000-0000-0000-0000-000000000002/receipt",
+    )
+    .await;
 
-    assert_eq!(status, StatusCode::NOT_FOUND, "expected 404 for unknown receipt");
-    assert!(body["error"].is_string(), "body must contain 'error' field: {body}");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "expected 404 for unknown receipt"
+    );
+    assert!(
+        body["error"].is_string(),
+        "body must contain 'error' field: {body}"
+    );
 }
 
 /// GET /traces/:trace_id returns 200 with at least one record after an invoke.
@@ -264,7 +286,10 @@ async fn test_get_trace_after_invoke() {
 
     assert_eq!(status, StatusCode::OK, "expected 200: {body}");
     let arr = body.as_array().expect("response must be a JSON array");
-    assert!(arr.len() >= 1, "trace must contain at least one record: {body}");
+    assert!(
+        !arr.is_empty(),
+        "trace must contain at least one record: {body}"
+    );
     assert_eq!(
         arr[0]["trace_id"].as_str().unwrap(),
         trace_id,
@@ -277,12 +302,15 @@ async fn test_get_trace_after_invoke() {
 async fn test_get_trace_empty_for_unknown_trace() {
     let app = make_app_with_db(":memory:");
 
-    let (status, body) =
-        get_json(&app, "/traces/00000000-0000-0000-0000-000000000003").await;
+    let (status, body) = get_json(&app, "/traces/00000000-0000-0000-0000-000000000003").await;
 
     assert_eq!(status, StatusCode::OK, "expected 200: {body}");
     let arr = body.as_array().expect("response must be a JSON array");
-    assert_eq!(arr.len(), 0, "unknown trace must return empty array: {body}");
+    assert_eq!(
+        arr.len(),
+        0,
+        "unknown trace must return empty array: {body}"
+    );
 }
 
 /// Second invoke's prev_record_digest equals ContentDigest::of_json(first_record).
@@ -295,36 +323,50 @@ async fn test_merkle_chain_second_invoke_has_prev_digest() {
     // First invoke — genesis record
     let (s, b1) = post_invoke(&app, &cell_id).await;
     assert_eq!(s, StatusCode::OK, "first invoke failed: {b1}");
-    let first_tid = b1["transition"]["transition_id"].as_str().unwrap().to_string();
+    let first_tid = b1["transition"]["transition_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Second invoke — must reference the first
     let (s, b2) = post_invoke(&app, &cell_id).await;
     assert_eq!(s, StatusCode::OK, "second invoke failed: {b2}");
-    let second_tid = b2["transition"]["transition_id"].as_str().unwrap().to_string();
+    let second_tid = b2["transition"]["transition_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // First record: genesis — prev_record_digest must be null
-    let (status, first_record_json) =
-        get_json(&app, &format!("/transitions/{first_tid}")).await;
-    assert_eq!(status, StatusCode::OK, "GET first transition failed: {first_record_json}");
+    let (status, first_record_json) = get_json(&app, &format!("/transitions/{first_tid}")).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET first transition failed: {first_record_json}"
+    );
     assert!(
         first_record_json["prev_record_digest"].is_null(),
         "genesis record must have null prev_record_digest: {first_record_json}"
     );
 
     // Second record: must have a non-null, non-empty prev_record_digest
-    let (status, second_record_json) =
-        get_json(&app, &format!("/transitions/{second_tid}")).await;
-    assert_eq!(status, StatusCode::OK, "GET second transition failed: {second_record_json}");
+    let (status, second_record_json) = get_json(&app, &format!("/transitions/{second_tid}")).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET second transition failed: {second_record_json}"
+    );
     let prev_digest_str = second_record_json["prev_record_digest"]
         .as_str()
         .expect("second record must have a non-null prev_record_digest string");
-    assert!(!prev_digest_str.is_empty(), "prev_record_digest must be a non-empty hex string");
+    assert!(
+        !prev_digest_str.is_empty(),
+        "prev_record_digest must be a non-empty hex string"
+    );
 
     // C-3: verify the hash actually links — recompute ContentDigest::of_json(first_record)
     // and compare to what is stored in second.prev_record_digest.
-    let first_record: audit::AuditRecord =
-        serde_json::from_value(first_record_json.clone())
-            .expect("first record must deserialize as AuditRecord");
+    let first_record: audit::AuditRecord = serde_json::from_value(first_record_json.clone())
+        .expect("first record must deserialize as AuditRecord");
     let expected_digest = azulejos_core::ids::ContentDigest::of_json(&first_record)
         .expect("ContentDigest::of_json must succeed");
     assert_eq!(

@@ -59,7 +59,11 @@ pub async fn publish_message(
     Json(req): Json<PublishMessageRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     // Phase 4: Actuator cells must not be message senders.
-    let from_cell = state.cell_registry.get(&req.from).await.map_err(ApiError::from)?;
+    let from_cell = state
+        .cell_registry
+        .get(&req.from)
+        .await
+        .map_err(ApiError::from)?;
     if matches!(from_cell.role, azulejos_core::graph::NodeRole::Actuator) {
         return Ok((
             StatusCode::FORBIDDEN,
@@ -68,7 +72,11 @@ pub async fn publish_message(
     }
 
     // Phase 4: Sensor cells must not receive messages.
-    let to_cell = state.cell_registry.get(&req.to).await.map_err(ApiError::from)?;
+    let to_cell = state
+        .cell_registry
+        .get(&req.to)
+        .await
+        .map_err(ApiError::from)?;
     if matches!(to_cell.role, azulejos_core::graph::NodeRole::Sensor) {
         return Ok((
             StatusCode::FORBIDDEN,
@@ -103,7 +111,8 @@ pub async fn publish_message(
     }
 
     // Enforce channel permissions via policy engine.
-    let recv_ok = state.policy_engine
+    let recv_ok = state
+        .policy_engine
         .check_channel_receive(&to_cell.policy, &req.channel)
         .await
         .unwrap_or(false);

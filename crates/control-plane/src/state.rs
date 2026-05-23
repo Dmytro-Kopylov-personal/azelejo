@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use audit::AuditLog;
@@ -31,8 +31,8 @@ pub struct AppState {
     pub tick_lock: Arc<Mutex<()>>,
     /// In-memory store for point-in-time runtime snapshots.
     pub snapshot_store: Arc<dyn SnapshotStore>,
-    /// Ring buffer of recent tick epoch records.
-    pub tick_history: Arc<tokio::sync::Mutex<crate::tick_history::TickHistory>>,
+    /// Ring buffer of recent tick epoch records (memory or persisted in SQLite).
+    pub tick_history: crate::tick_history::TickHistoryHandle,
     /// Active failure scenarios for injection during tick execution.
     pub scenario_store: Arc<dyn crate::scenario_store::ScenarioStore>,
     /// Registered invariants for assertion checking.

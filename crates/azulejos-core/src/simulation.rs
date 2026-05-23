@@ -54,21 +54,22 @@ pub enum FailureScenario {
         count: u32,
     },
     /// Multiply the cell's fuel_limit by `factor` (0.0–1.0) during this tick.
-    FuelReduction {
-        cell_id: CellId,
-        factor: f64,
-    },
+    FuelReduction { cell_id: CellId, factor: f64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ScenarioId(pub Uuid);
 
 impl ScenarioId {
-    pub fn new() -> Self { ScenarioId(Uuid::new_v4()) }
+    pub fn new() -> Self {
+        ScenarioId(Uuid::new_v4())
+    }
 }
 
 impl Default for ScenarioId {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl std::fmt::Display for ScenarioId {
@@ -109,20 +110,22 @@ pub enum InvariantKind {
         expected_value: serde_json::Value,
     },
     /// The cell never reached Terminated status (checked at eval time against registry).
-    CellNotTerminated {
-        cell_id: CellId,
-    },
+    CellNotTerminated { cell_id: CellId },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct InvariantId(pub Uuid);
 
 impl InvariantId {
-    pub fn new() -> Self { InvariantId(Uuid::new_v4()) }
+    pub fn new() -> Self {
+        InvariantId(Uuid::new_v4())
+    }
 }
 
 impl Default for InvariantId {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl std::fmt::Display for InvariantId {

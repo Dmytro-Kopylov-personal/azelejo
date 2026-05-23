@@ -2,6 +2,7 @@
 name = "epoch-grid"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "epoch-grid"

@@ -36,7 +36,7 @@ curl -s -X POST http://localhost:7777/modules \
 
 | Status | Condition |
 |--------|-----------|
-| `400` | Empty body |
+| `400` | Empty body; invalid WASM; or module violates the replay contract (e.g. WASI imports) |
 
 ---
 
@@ -515,14 +515,92 @@ curl -s -X POST http://localhost:7777/tick
 
 ---
 
-## State (stub — not yet implemented)
+## State
 
-| Method | Path | Status |
-|--------|------|--------|
-| `GET` | `/cells/:id/state` | `501 Not Implemented` |
-| `GET` | `/cells/:id/state/history` | `501 Not Implemented` |
+### GET /cells/:id/state
 
-These endpoints are reserved for a future milestone.
+Returns the cell's current state document: `revision`, key/value `data`, content `digest`, timestamps, and last writer `transition_id`.
+
+**Response** `200 OK`
+
+```json
+{
+  "cell_id": "550e8400-e29b-41d4-a716-446655440000",
+  "revision": 3,
+  "data": { "counter": 2 },
+  "digest": "…",
+  "updated_at": "…",
+  "updated_by": "…"
+}
+```
+
+**Errors**
+
+| Status | Condition |
+|--------|-----------|
+| `404` | Unknown cell ID or invalid UUID |
+
+---
+
+### GET /cells/:id/state/history
+
+Returns the persisted revision history (`StateRevision` entries: patch, digests, transition id, timestamp). The in-memory state store used in some examples returns an empty array; the SQLite-backed store returns one row per successful commit.
+
+**Response** `200 OK`
+
+```json
+[
+  {
+    "cell_id": "550e8400-…",
+    "revision": 1,
+    "patch": { "ops": [ … ] },
+    "transition_id": "…",
+    "digest_before": "…",
+    "digest_after": "…",
+    "created_at": "…"
+  }
+]
+```
+
+**Errors**
+
+| Status | Condition |
+|--------|-----------|
+| `404` | Unknown cell ID or invalid UUID |
+
+---
+
+## Snapshots (Phase I)
+
+### POST /snapshots
+
+Take a consistent point-in-time snapshot (holds tick lock). Returns metadata only.
+
+**Response** `201 Created` — `SnapshotMeta` (`id`, `epoch`, `taken_at`, `cell_count`).
+
+### GET /snapshots
+
+List snapshot metadata, newest first.
+
+### GET /snapshots/:id
+
+Full `Snapshot` JSON (cells, states, graph, mailboxes).
+
+### POST /snapshots/:id/restore
+
+Restore runtime from a snapshot (holds tick lock). Returns `SnapshotMeta` of the restored image.
+
+### POST /snapshots/:id/fork
+
+Duplicate an existing snapshot under a **new** id and `taken_at`. Does not change live runtime; useful for branching checkpoints in the snapshot archive.
+
+**Response** `201 Created` — new `SnapshotMeta`.
+
+**Errors**
+
+| Status | Condition |
+|--------|-----------|
+| `404` | Unknown snapshot id / invalid UUID |
 
 ---
 
@@ -539,11 +617,10 @@ All error responses use a consistent JSON body:
 
 | HTTP Status | Meaning |
 |------------|---------|
-| `400 Bad Request` | Invalid input (UUID parse failure, malformed JSON, empty body) |
+| `400 Bad Request` | Invalid input (UUID parse failure, malformed JSON, empty body, invalid WASM, determinism check failure) |
 | `403 Forbidden` | Message route not permitted by graph |
 | `404 Not Found` | Resource does not exist |
 | `409 Conflict` | Cell not Idle, optimistic lock failure, or cyclic graph |
 | `423 Locked` | Concurrent tick in progress |
 | `500 Internal Server Error` | Unexpected host error (logged server-side) |
-| `501 Not Implemented` | Stub endpoint |
 | `503 Service Unavailable` | Mailbox full |
