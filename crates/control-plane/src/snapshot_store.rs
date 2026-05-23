@@ -70,7 +70,7 @@ impl SnapshotStore for InMemorySnapshotStore {
             .map(|s| s.meta())
             .collect();
         // Newest first.
-        metas.sort_by(|a, b| b.taken_at.cmp(&a.taken_at));
+        metas.sort_by_key(|m| std::cmp::Reverse(m.taken_at));
         Ok(metas)
     }
 }
