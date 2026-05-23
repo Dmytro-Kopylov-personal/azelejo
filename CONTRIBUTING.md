@@ -11,7 +11,13 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-Formatting and lints (also enforced in CI):
+Run the full CI suite locally (same steps as GitHub Actions, run sequentially):
+
+```bash
+./scripts/ci.sh
+```
+
+Or run individual steps:
 
 ```bash
 cargo fmt --all
