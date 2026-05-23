@@ -772,16 +772,14 @@ async fn run_loop(
                     KeyCode::Char('-') => {
                         tui.tick_speed = tui.tick_speed.saturating_sub(1).max(1);
                     }
-                    KeyCode::Tab => {
-                        if tui.view_mode == ViewMode::Live {
-                            tui.live_right = match tui.live_right {
-                                LiveRightPanel::TickLog => LiveRightPanel::ServerTicks,
-                                LiveRightPanel::ServerTicks => LiveRightPanel::Mailbox,
-                                LiveRightPanel::Mailbox => LiveRightPanel::TickLog,
-                            };
-                            if tui.live_right == LiveRightPanel::Mailbox {
-                                tui.refresh_mailbox_for_selection().await;
-                            }
+                    KeyCode::Tab if tui.view_mode == ViewMode::Live => {
+                        tui.live_right = match tui.live_right {
+                            LiveRightPanel::TickLog => LiveRightPanel::ServerTicks,
+                            LiveRightPanel::ServerTicks => LiveRightPanel::Mailbox,
+                            LiveRightPanel::Mailbox => LiveRightPanel::TickLog,
+                        };
+                        if tui.live_right == LiveRightPanel::Mailbox {
+                            tui.refresh_mailbox_for_selection().await;
                         }
                     }
                     // History mode toggle
@@ -804,13 +802,11 @@ async fn run_loop(
                                 (tui.history_offset + 1).min(tui.history.len() - 1);
                         }
                     }
-                    KeyCode::Right | KeyCode::Char('l') => {
-                        if tui.view_mode == ViewMode::History {
-                            if tui.history_offset == 0 {
-                                tui.view_mode = ViewMode::Live;
-                            } else {
-                                tui.history_offset = tui.history_offset.saturating_sub(1);
-                            }
+                    KeyCode::Right | KeyCode::Char('l') if tui.view_mode == ViewMode::History => {
+                        if tui.history_offset == 0 {
+                            tui.view_mode = ViewMode::Live;
+                        } else {
+                            tui.history_offset = tui.history_offset.saturating_sub(1);
                         }
                     }
                     KeyCode::Down => {
