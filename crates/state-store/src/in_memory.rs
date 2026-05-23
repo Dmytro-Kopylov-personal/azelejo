@@ -80,8 +80,7 @@ impl crate::StateStore for InMemoryStateStore {
         }
 
         state.revision += 1;
-        state.digest = ContentDigest::of_json(&state.data)
-            .map_err(AzulejosError::Serialization)?;
+        state.digest = ContentDigest::of_json(&state.data).map_err(AzulejosError::Serialization)?;
         state.updated_at = Utc::now();
         state.updated_by = transition_id;
 
@@ -129,7 +128,9 @@ fn apply_op(data: &mut BTreeMap<String, StateValue>, op: PatchOp) -> Result<()> 
             data.insert(key, StateValue::Int(current + delta));
         }
         PatchOp::Append { key, value } => {
-            let entry = data.entry(key.clone()).or_insert_with(|| StateValue::List(vec![]));
+            let entry = data
+                .entry(key.clone())
+                .or_insert_with(|| StateValue::List(vec![]));
             match entry {
                 StateValue::List(v) => v.push(value),
                 other => {

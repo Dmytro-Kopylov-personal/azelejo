@@ -98,9 +98,21 @@ Matching digests confirm the module respects the contract. A mismatch means the 
 
 ---
 
-## Known limitations
+## Runtime enforcement (upload time)
 
-- **No runtime enforcement.** The system does not prevent a module from calling `clock_time_get` or `random_get`. Determinism is a contract the module author must uphold; the runtime trusts it.
-- **No WIT/component model yet.** The host function surface (`alloc`, `run`, `memory`) is defined by convention, not by a `wit-bindgen` interface. There is no static check that a module only uses permitted host calls.
+On `POST /modules`, the control plane validates the WASM bytes with **wasmtime** and rejects any module that **imports a host module whose name contains `"wasi"`** (case-insensitive). That blocks the usual `wasi_snapshot_preview1` surface (clock, random, `proc_exit`, etc.).
+
+This check does **not**:
+
+- Prove full determinism (e.g. ambiguous float usage or self-contained traps are not analyzed).
+- Inspect custom host modules named without the substring `wasi`.
+
+Modules that fail to parse or compile still return **400 Bad Request** with an error message.
+
+---
+
+## Known limitations (beyond WASI)
+
+- **No WIT/component model yet.** The host ABI is conventional (`memory`, `alloc`, `run`); there is no generated interface that proves a module only imports those capabilities.
 - **Replay IDs differ by design.** Audit log entries created during replay carry new `TransitionId` and `TraceId` values. This is intentional — replayed history is distinct from original history in the audit trail.
 - **Single-node only.** The snapshot and replay system captures the full runtime state of one node. Multi-node federation (roadmap Phase IV) will require a rethink of snapshot semantics.

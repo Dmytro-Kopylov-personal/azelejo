@@ -37,10 +37,10 @@ pub trait StateStore: Send + Sync {
     async fn restore_all(&self, states: Vec<CellState>) -> Result<()>;
 }
 
+pub mod cell_registry;
+pub mod in_memory;
 pub mod schema;
 pub mod sqlite;
-pub mod in_memory;
-pub mod cell_registry;
 
 pub use cell_registry::{CellRegistry, InMemoryCellRegistry, SqliteCellRegistry};
 pub use in_memory::InMemoryStateStore;

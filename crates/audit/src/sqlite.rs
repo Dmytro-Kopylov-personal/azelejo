@@ -62,7 +62,11 @@ fn parse_timestamp(s: &str) -> Result<chrono::DateTime<Utc>> {
 
 #[async_trait::async_trait]
 impl crate::AuditLog for SqliteAuditLog {
-    async fn record_transition(&self, result: &TransitionResult, receipt: &Receipt) -> Result<AuditId> {
+    async fn record_transition(
+        &self,
+        result: &TransitionResult,
+        receipt: &Receipt,
+    ) -> Result<AuditId> {
         let audit_id = AuditId::new();
         debug!(
             audit_id = %audit_id.0,
@@ -190,7 +194,15 @@ impl crate::AuditLog for SqliteAuditLog {
             )
             .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
-        let rows: Vec<(String, String, String, String, String, Option<String>, String)> = stmt
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+        )> = stmt
             .query_map([&trace_id_str], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -229,7 +241,18 @@ impl crate::AuditLog for SqliteAuditLog {
             .lock()
             .map_err(|_| AzulejosError::Storage("audit mutex poisoned".to_string()))?;
 
-        let row: (String, String, String, String, String, String, String, String, String, String) = conn
+        let row: (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = conn
             .query_row(
                 "SELECT transition_id, cell_id, module_id, policy_digest, input_digest, \
                         output_digest, state_before_digest, state_after_digest, status, timestamp \
@@ -258,7 +281,8 @@ impl crate::AuditLog for SqliteAuditLog {
                 other => AzulejosError::Storage(other.to_string()),
             })?;
 
-        let (tid_str, cid_str, mod_str, pol_str, in_str, out_str, sb_str, sa_str, st_str, ts_str) = row;
+        let (tid_str, cid_str, mod_str, pol_str, in_str, out_str, sb_str, sa_str, st_str, ts_str) =
+            row;
 
         let status: TransitionStatus = serde_json::from_str(&st_str)?;
         let timestamp = parse_timestamp(&ts_str)?;

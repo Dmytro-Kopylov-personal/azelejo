@@ -1,15 +1,17 @@
 use axum::{extract::State, Json};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use uuid::Uuid;
 
 use azulejos_core::cell::CellStatus;
 use azulejos_core::ids::{CellId, TraceId};
 use azulejos_core::message::DropReason;
 use azulejos_core::policy::PolicySpec;
-use azulejos_core::simulation::{CellEpochResult, DroppedMessage, FailureScenario, TickEpochRecord};
+use azulejos_core::simulation::{
+    CellEpochResult, DroppedMessage, FailureScenario, TickEpochRecord,
+};
 use azulejos_core::snapshot::SnapshotId;
 use azulejos_core::transition::{ExecutionContext, TickPayload, TransitionInput, TransitionStatus};
 use chrono::Utc;
@@ -75,22 +77,34 @@ pub async fn diff_run(
         .map_err(|_| ApiError::bad_request("invalid snapshot_id"))?;
 
     // Load snapshot.
-    let snapshot = state.snapshot_store.get(&snap_id).await
+    let snapshot = state
+        .snapshot_store
+        .get(&snap_id)
+        .await
         .map_err(ApiError::from)?;
 
     // Resolve variant scenarios from the registered scenario store.
-    let variant_scenarios: Vec<FailureScenario> = req.variant.scenario_ids.iter()
+    let variant_scenarios: Vec<FailureScenario> = req
+        .variant
+        .scenario_ids
+        .iter()
         .map(|sid| {
-            let id = sid.parse::<azulejos_core::simulation::ScenarioId>()
+            let id = sid
+                .parse::<azulejos_core::simulation::ScenarioId>()
                 .map_err(|_| ApiError::bad_request("invalid scenario id in variant"))?;
-            state.scenario_store.get(id)
+            state
+                .scenario_store
+                .get(id)
                 .map(|r| r.scenario)
                 .ok_or_else(|| ApiError::not_found("scenario not found"))
         })
         .collect::<Result<Vec<_>, _>>()?;
 
     // Parse per-cell policy overrides (keys are UUID strings).
-    let policy_overrides: HashMap<CellId, PolicySpec> = req.variant.policy_overrides.iter()
+    let policy_overrides: HashMap<CellId, PolicySpec> = req
+        .variant
+        .policy_overrides
+        .iter()
         .map(|(k, v)| {
             Uuid::parse_str(k)
                 .map(|u| (CellId(u), v.clone()))
@@ -105,7 +119,8 @@ pub async fn diff_run(
         req.steps,
         vec![],
         HashMap::new(),
-    ).await?;
+    )
+    .await?;
 
     // Run variant branch.
     let variant_epochs = run_branch(
@@ -114,11 +129,16 @@ pub async fn diff_run(
         req.steps,
         variant_scenarios,
         policy_overrides,
-    ).await?;
+    )
+    .await?;
 
     let epoch_diffs = compute_diffs(&baseline_epochs, &variant_epochs);
 
-    Ok(Json(DiffRunResult { baseline_epochs, variant_epochs, epoch_diffs }))
+    Ok(Json(DiffRunResult {
+        baseline_epochs,
+        variant_epochs,
+        epoch_diffs,
+    }))
 }
 
 // ── Branch execution ──────────────────────────────────────────────────────────
@@ -136,37 +156,50 @@ async fn run_branch(
     let branch_messaging = Arc::new(messaging::mailbox::InProcessMessaging::new());
 
     // Create an isolated in-memory SQLite graph for this branch.
-    let conn = rusqlite::Connection::open_in_memory()
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    graph::schema::apply_schema(&conn)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let branch_graph = graph::store::SqlitePetgraphStore::new(
-        Arc::new(std::sync::Mutex::new(conn)),
-    ).map_err(|e| ApiError::internal(e.to_string()))?;
+    let conn =
+        rusqlite::Connection::open_in_memory().map_err(|e| ApiError::internal(e.to_string()))?;
+    graph::schema::apply_schema(&conn).map_err(|e| ApiError::internal(e.to_string()))?;
+    let branch_graph =
+        graph::store::SqlitePetgraphStore::new(Arc::new(std::sync::Mutex::new(conn)))
+            .map_err(|e| ApiError::internal(e.to_string()))?;
 
     // Restore all subsystems from snapshot.
-    branch_state_store.restore_all(snapshot.cell_states.clone()).await
+    branch_state_store
+        .restore_all(snapshot.cell_states.clone())
+        .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    branch_cell_registry.restore_all(snapshot.cells.clone()).await
+    branch_cell_registry
+        .restore_all(snapshot.cells.clone())
+        .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    branch_messaging.restore_mailboxes(snapshot.mailboxes.clone()).await
+    branch_messaging
+        .restore_mailboxes(snapshot.mailboxes.clone())
+        .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    branch_graph.restore_all(snapshot.graph_nodes.clone(), snapshot.edges.clone()).await
+    branch_graph
+        .restore_all(snapshot.graph_nodes.clone(), snapshot.edges.clone())
+        .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
     // Apply policy overrides to the branch cell registry.
     for (cell_id, spec) in &policy_overrides {
         let policy = azulejos_core::policy::Policy::new(spec.clone())
             .map_err(|e| ApiError::internal(e.to_string()))?;
-        branch_cell_registry.update_policy(cell_id, policy).await
+        branch_cell_registry
+            .update_policy(cell_id, policy)
+            .await
             .map_err(|e| ApiError::internal(e.to_string()))?;
     }
 
     // Compute topological execution order once — graph topology is fixed for all ticks.
-    let ordered = branch_graph.topological_order().await
+    let ordered = branch_graph
+        .topological_order()
+        .await
         .map_err(|_| ApiError::conflict("graph contains a cycle"))?;
     let cell_order: Vec<CellId> = if ordered.is_empty() {
-        branch_cell_registry.list().await
+        branch_cell_registry
+            .list()
+            .await
             .map_err(|e| ApiError::internal(e.to_string()))?
             .into_iter()
             .map(|c| c.id)
@@ -193,7 +226,8 @@ async fn run_branch(
             &cell_order,
             Arc::clone(&branch_epoch),
             &scenarios,
-        ).await?;
+        )
+        .await?;
         records.push(record);
     }
 
@@ -277,8 +311,16 @@ async fn run_one_branch_tick(
         // Apply FuelReduction scenario.
         let mut policy = cell.policy.clone();
         if let Some(factor) = scenarios.iter().find_map(|s| {
-            if let FailureScenario::FuelReduction { cell_id: cid, factor } = s {
-                if cid == cell_id { Some(*factor) } else { None }
+            if let FailureScenario::FuelReduction {
+                cell_id: cid,
+                factor,
+            } = s
+            {
+                if cid == cell_id {
+                    Some(*factor)
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -311,20 +353,26 @@ async fn run_one_branch_tick(
         if let Ok(result) = exec_result {
             // Commit state on success.
             if result.status == TransitionStatus::Ok {
-                let _ = state_store.commit(
-                    cell_id,
-                    result.state_patch,
-                    expected_revision,
-                    result.transition_id,
-                ).await;
+                let _ = state_store
+                    .commit(
+                        cell_id,
+                        result.state_patch,
+                        expected_revision,
+                        result.transition_id,
+                    )
+                    .await;
             }
 
             // Route outgoing messages, applying MessageDrop scenario.
             for msg in &result.emitted {
                 let should_drop = scenarios.iter().any(|s| {
-                    if let FailureScenario::MessageDrop { cell_id: opt_cid, channel_id: opt_ch } = s {
-                        let cell_match = opt_cid.as_ref().map_or(true, |cid| cid == &msg.from);
-                        let chan_match = opt_ch.as_ref().map_or(true, |ch| ch == &msg.channel_id);
+                    if let FailureScenario::MessageDrop {
+                        cell_id: opt_cid,
+                        channel_id: opt_ch,
+                    } = s
+                    {
+                        let cell_match = opt_cid.as_ref().is_none_or(|cid| cid == &msg.from);
+                        let chan_match = opt_ch.as_ref().is_none_or(|ch| ch == &msg.channel_id);
                         cell_match && chan_match
                     } else {
                         false
@@ -352,26 +400,34 @@ async fn run_one_branch_tick(
         });
     }
 
-    Ok(TickEpochRecord { epoch, cell_results, dropped_messages })
+    Ok(TickEpochRecord {
+        epoch,
+        cell_results,
+        dropped_messages,
+    })
 }
 
 // ── Diff computation ──────────────────────────────────────────────────────────
 
 fn compute_diffs(baseline: &[TickEpochRecord], variant: &[TickEpochRecord]) -> Vec<EpochDiff> {
-    baseline.iter().zip(variant.iter()).map(|(b, v)| {
-        let mut cells_differing = Vec::new();
-        for br in &b.cell_results {
-            if let Some(vr) = v.cell_results.iter().find(|r| r.cell_id == br.cell_id) {
-                if br.skipped != vr.skipped || br.failed != vr.failed {
-                    cells_differing.push(br.cell_id.clone());
+    baseline
+        .iter()
+        .zip(variant.iter())
+        .map(|(b, v)| {
+            let mut cells_differing = Vec::new();
+            for br in &b.cell_results {
+                if let Some(vr) = v.cell_results.iter().find(|r| r.cell_id == br.cell_id) {
+                    if br.skipped != vr.skipped || br.failed != vr.failed {
+                        cells_differing.push(br.cell_id.clone());
+                    }
                 }
             }
-        }
-        EpochDiff {
-            epoch: b.epoch,
-            cells_differing,
-            messages_dropped_baseline: b.dropped_messages.len() as u32,
-            messages_dropped_variant: v.dropped_messages.len() as u32,
-        }
-    }).collect()
+            EpochDiff {
+                epoch: b.epoch,
+                cells_differing,
+                messages_dropped_baseline: b.dropped_messages.len() as u32,
+                messages_dropped_variant: v.dropped_messages.len() as u32,
+            }
+        })
+        .collect()
 }

@@ -8,9 +8,9 @@
 //! `make_app_with_db(path)` wires the full SQLite-backed store stack:
 //!   SqliteStateStore + SqliteCellRegistry + SqlitePetgraphStore + SqliteAuditLog.
 
+use audit::sqlite::SqliteAuditLog;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use audit::sqlite::SqliteAuditLog;
 use azulejos_core::{CreateCellRequest, ModuleId, NodeRole, Policy};
 use control_plane::{router, state::AppState};
 use graph::store::SqlitePetgraphStore;
@@ -43,27 +43,26 @@ fn test_wasm_bytes() -> Vec<u8> {
 /// Pass `":memory:"` for an isolated in-memory DB (tests 1-7).
 /// Pass a tempfile path for persistence across recreations (test 8).
 fn make_app_with_db(db_path: &str) -> axum::Router {
-    let conn = rusqlite::Connection::open(db_path)
-        .expect("SQLite connection must open");
+    let conn = rusqlite::Connection::open(db_path).expect("SQLite connection must open");
     state_store::schema::apply_schema(&conn).expect("state_store schema must apply");
     audit::schema::apply_schema(&conn).expect("audit schema must apply");
     graph::schema::apply_schema(&conn).expect("graph schema must apply");
     let conn = Arc::new(std::sync::Mutex::new(conn));
 
     let state = Arc::new(AppState {
-        runtime:       Arc::new(WasmtimeEngine::new().unwrap()),
-        state_store:   Arc::new(SqliteStateStore::new(Arc::clone(&conn))),
-        module_store:  Arc::new(InMemoryModuleStore::new()),
+        runtime: Arc::new(WasmtimeEngine::new().unwrap()),
+        state_store: Arc::new(SqliteStateStore::new(Arc::clone(&conn))),
+        module_store: Arc::new(InMemoryModuleStore::new()),
         cell_registry: Arc::new(SqliteCellRegistry::new(Arc::clone(&conn))),
-        graph:         Arc::new(SqlitePetgraphStore::new(Arc::clone(&conn)).unwrap()),
-        messaging:     Arc::new(InProcessMessaging::new()),
-        audit:         Arc::new(SqliteAuditLog::new(Arc::clone(&conn))),
+        graph: Arc::new(SqlitePetgraphStore::new(Arc::clone(&conn)).unwrap()),
+        messaging: Arc::new(InProcessMessaging::new()),
+        audit: Arc::new(SqliteAuditLog::new(Arc::clone(&conn))),
         policy_engine: Arc::new(policy::engine::DefaultPolicyEngine),
-        epoch:         Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        tick_lock:      Arc::new(tokio::sync::Mutex::new(())),
+        epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
-        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
+        scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
     router::build(state)
@@ -93,9 +92,9 @@ async fn post_module(app: &axum::Router, wasm: Vec<u8>) -> (StatusCode, serde_js
 
 async fn post_cell(app: &axum::Router, module_id: &str) -> (StatusCode, serde_json::Value) {
     let req = CreateCellRequest {
-        module_id:     ModuleId(module_id.to_string()),
-        policy:        Policy::default_worker().unwrap(),
-        role:          NodeRole::Worker,
+        module_id: ModuleId(module_id.to_string()),
+        policy: Policy::default_worker().unwrap(),
+        role: NodeRole::Worker,
         initial_state: None,
     };
     let resp = app
@@ -114,11 +113,7 @@ async fn post_cell(app: &axum::Router, module_id: &str) -> (StatusCode, serde_js
     (status, collect_json(resp.into_body()).await)
 }
 
-async fn post_edge(
-    app: &axum::Router,
-    from: &str,
-    to: &str,
-) -> (StatusCode, serde_json::Value) {
+async fn post_edge(app: &axum::Router, from: &str, to: &str) -> (StatusCode, serde_json::Value) {
     let body = serde_json::json!({
         "from": from,
         "to": to,
@@ -232,7 +227,11 @@ async fn test_create_cell_adds_node_to_graph() {
 
     let (status, body) = get_neighbors(&app, &cell_id).await;
 
-    assert_eq!(status, StatusCode::OK, "expected 200 from neighbors, got: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "expected 200 from neighbors, got: {body}"
+    );
     assert_eq!(
         body.as_array().unwrap().len(),
         0,
@@ -264,10 +263,17 @@ async fn test_get_edges_returns_added_edge() {
 
     let (status, body) = get_edges(&app).await;
 
-    assert_eq!(status, StatusCode::OK, "GET /graph/edges must return 200: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET /graph/edges must return 200: {body}"
+    );
     let edges = body.as_array().expect("response must be a JSON array");
     let found = edges.iter().any(|e| e["id"].as_str() == Some(&edge_id));
-    assert!(found, "edge {edge_id} must appear in GET /graph/edges: {body}");
+    assert!(
+        found,
+        "edge {edge_id} must appear in GET /graph/edges: {body}"
+    );
 }
 
 /// After deleting an edge, GET /graph/edges no longer contains it.
@@ -285,7 +291,10 @@ async fn test_delete_edge_removes_from_get() {
     let (_, body) = get_edges(&app).await;
     let edges = body.as_array().expect("response must be a JSON array");
     let still_present = edges.iter().any(|e| e["id"].as_str() == Some(&edge_id));
-    assert!(!still_present, "deleted edge {edge_id} must not appear in GET /graph/edges: {body}");
+    assert!(
+        !still_present,
+        "deleted edge {edge_id} must not appear in GET /graph/edges: {body}"
+    );
 }
 
 /// GET /graph/cells/:id/neighbors returns the edge for cell A after adding A→B.
@@ -299,10 +308,17 @@ async fn test_get_neighbors_returns_connected_edges() {
 
     let (status, body) = get_neighbors(&app, &cell_a).await;
 
-    assert_eq!(status, StatusCode::OK, "expected 200 from neighbors: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "expected 200 from neighbors: {body}"
+    );
     let edges = body.as_array().expect("neighbors must be a JSON array");
     let found = edges.iter().any(|e| e["id"].as_str() == Some(&edge_id));
-    assert!(found, "edge {edge_id} must appear in cell A's neighbors: {body}");
+    assert!(
+        found,
+        "edge {edge_id} must appear in cell A's neighbors: {body}"
+    );
 }
 
 /// A cell with no edges reports an empty neighbor list (not an error).
@@ -313,7 +329,11 @@ async fn test_get_neighbors_empty_for_isolated_cell() {
 
     let (status, body) = get_neighbors(&app, &cell_id).await;
 
-    assert_eq!(status, StatusCode::OK, "expected 200 for isolated cell: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "expected 200 for isolated cell: {body}"
+    );
     assert_eq!(
         body.as_array().unwrap().len(),
         0,
@@ -356,7 +376,11 @@ async fn test_graph_persists_across_store_recreation() {
     let app2 = make_app_with_db(&db_path);
     let (status, body) = get_edges(&app2).await;
 
-    assert_eq!(status, StatusCode::OK, "GET /graph/edges must return 200: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET /graph/edges must return 200: {body}"
+    );
     let edges = body.as_array().expect("response must be a JSON array");
     let found = edges.iter().any(|e| e["id"].as_str() == Some(&edge_id));
     assert!(
@@ -388,18 +412,32 @@ async fn test_validate_unidirectional_edge_permits_forward_only() {
 
     store.add_node(&cell_a, NodeRole::Worker).await.unwrap();
     store.add_node(&cell_b, NodeRole::Worker).await.unwrap();
-    store.add_edge(
-        cell_a.clone(), cell_b.clone(),
-        EdgeKind::MessageChannel {
-            channels: vec![channel.clone()],
-            direction: EdgeDirection::Unidirectional,
-        },
-    ).await.unwrap();
+    store
+        .add_edge(
+            cell_a.clone(),
+            cell_b.clone(),
+            EdgeKind::MessageChannel {
+                channels: vec![channel.clone()],
+                direction: EdgeDirection::Unidirectional,
+            },
+        )
+        .await
+        .unwrap();
 
-    assert!(store.validate_message_route(&cell_a, &cell_b, &channel).await.unwrap(),
-        "forward direction must be permitted");
-    assert!(!store.validate_message_route(&cell_b, &cell_a, &channel).await.unwrap(),
-        "reverse direction must be denied on Unidirectional edge");
+    assert!(
+        store
+            .validate_message_route(&cell_a, &cell_b, &channel)
+            .await
+            .unwrap(),
+        "forward direction must be permitted"
+    );
+    assert!(
+        !store
+            .validate_message_route(&cell_b, &cell_a, &channel)
+            .await
+            .unwrap(),
+        "reverse direction must be denied on Unidirectional edge"
+    );
 }
 
 #[tokio::test]
@@ -411,18 +449,32 @@ async fn test_validate_bidirectional_edge_permits_both_directions() {
 
     store.add_node(&cell_a, NodeRole::Worker).await.unwrap();
     store.add_node(&cell_b, NodeRole::Worker).await.unwrap();
-    store.add_edge(
-        cell_a.clone(), cell_b.clone(),
-        EdgeKind::MessageChannel {
-            channels: vec![channel.clone()],
-            direction: EdgeDirection::Bidirectional,
-        },
-    ).await.unwrap();
+    store
+        .add_edge(
+            cell_a.clone(),
+            cell_b.clone(),
+            EdgeKind::MessageChannel {
+                channels: vec![channel.clone()],
+                direction: EdgeDirection::Bidirectional,
+            },
+        )
+        .await
+        .unwrap();
 
-    assert!(store.validate_message_route(&cell_a, &cell_b, &channel).await.unwrap(),
-        "A→B must be permitted");
-    assert!(store.validate_message_route(&cell_b, &cell_a, &channel).await.unwrap(),
-        "B→A must be permitted on Bidirectional edge");
+    assert!(
+        store
+            .validate_message_route(&cell_a, &cell_b, &channel)
+            .await
+            .unwrap(),
+        "A→B must be permitted"
+    );
+    assert!(
+        store
+            .validate_message_route(&cell_b, &cell_a, &channel)
+            .await
+            .unwrap(),
+        "B→A must be permitted on Bidirectional edge"
+    );
 }
 
 #[tokio::test]
@@ -431,20 +483,29 @@ async fn test_validate_channel_not_in_edge_is_denied() {
     let cell_a = CellId::new();
     let cell_b = CellId::new();
     let allowed = ChannelId("ch-allowed".to_string());
-    let denied  = ChannelId("ch-denied".to_string());
+    let denied = ChannelId("ch-denied".to_string());
 
     store.add_node(&cell_a, NodeRole::Worker).await.unwrap();
     store.add_node(&cell_b, NodeRole::Worker).await.unwrap();
-    store.add_edge(
-        cell_a.clone(), cell_b.clone(),
-        EdgeKind::MessageChannel {
-            channels: vec![allowed],
-            direction: EdgeDirection::Unidirectional,
-        },
-    ).await.unwrap();
+    store
+        .add_edge(
+            cell_a.clone(),
+            cell_b.clone(),
+            EdgeKind::MessageChannel {
+                channels: vec![allowed],
+                direction: EdgeDirection::Unidirectional,
+            },
+        )
+        .await
+        .unwrap();
 
-    assert!(!store.validate_message_route(&cell_a, &cell_b, &denied).await.unwrap(),
-        "channel not listed in edge must be denied");
+    assert!(
+        !store
+            .validate_message_route(&cell_a, &cell_b, &denied)
+            .await
+            .unwrap(),
+        "channel not listed in edge must be denied"
+    );
 }
 
 #[tokio::test]
@@ -456,13 +517,24 @@ async fn test_validate_depends_on_edge_does_not_permit_messaging() {
 
     store.add_node(&cell_a, NodeRole::Worker).await.unwrap();
     store.add_node(&cell_b, NodeRole::Worker).await.unwrap();
-    store.add_edge(
-        cell_a.clone(), cell_b.clone(),
-        EdgeKind::DependsOn { lifecycle_coupled: false },
-    ).await.unwrap();
+    store
+        .add_edge(
+            cell_a.clone(),
+            cell_b.clone(),
+            EdgeKind::DependsOn {
+                lifecycle_coupled: false,
+            },
+        )
+        .await
+        .unwrap();
 
-    assert!(!store.validate_message_route(&cell_a, &cell_b, &channel).await.unwrap(),
-        "DependsOn edge must not permit messaging");
+    assert!(
+        !store
+            .validate_message_route(&cell_a, &cell_b, &channel)
+            .await
+            .unwrap(),
+        "DependsOn edge must not permit messaging"
+    );
 }
 
 #[tokio::test]
@@ -476,6 +548,11 @@ async fn test_validate_no_edge_is_denied() {
     store.add_node(&cell_b, NodeRole::Worker).await.unwrap();
     // No edge added
 
-    assert!(!store.validate_message_route(&cell_a, &cell_b, &channel).await.unwrap(),
-        "no edge must default-deny");
+    assert!(
+        !store
+            .validate_message_route(&cell_a, &cell_b, &channel)
+            .await
+            .unwrap(),
+        "no edge must default-deny"
+    );
 }

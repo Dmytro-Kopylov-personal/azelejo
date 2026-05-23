@@ -2,15 +2,15 @@ use axum::{extract::State, Json};
 use azulejos_core::cell::CellStatus;
 use azulejos_core::graph::{EdgeKind, NodeRole};
 use azulejos_core::ids::{ChannelId, ContentDigest, TraceId};
-use std::collections::HashMap;
 use azulejos_core::message::{DropReason, MessageDeliveryStatus, MessageOutcome};
 use azulejos_core::policy::StatePermissions;
 use azulejos_core::receipt::Receipt;
 use azulejos_core::transition::{ExecutionContext, TickPayload, TransitionInput, TransitionStatus};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use crate::handlers::ApiError;
 use crate::state::AppState;
@@ -55,7 +55,9 @@ pub async fn advance_tick(
     // Serialise concurrent ticks: only one epoch may execute at a time.
     // `try_lock` returns an error immediately if another tick holds the lock,
     // which becomes a 423 Locked response rather than queuing up a flood of ticks.
-    let _tick_guard = state.tick_lock.try_lock()
+    let _tick_guard = state
+        .tick_lock
+        .try_lock()
         .map_err(|_| ApiError::locked("another tick is already in progress"))?;
     run_tick_inner(&state, true).await.map(Json)
 }
@@ -108,7 +110,12 @@ pub(crate) async fn run_tick_inner(
 
     // Apply MailboxFlood scenarios: inject synthetic messages into target mailboxes.
     for scen in &active_scenarios {
-        if let azulejos_core::simulation::FailureScenario::MailboxFlood { cell_id, channel_id, count } = &scen.scenario {
+        if let azulejos_core::simulation::FailureScenario::MailboxFlood {
+            cell_id,
+            channel_id,
+            count,
+        } = &scen.scenario
+        {
             for _ in 0..*count {
                 let synthetic = azulejos_core::message::Message {
                     id: azulejos_core::ids::MessageId(uuid::Uuid::new_v4()),
@@ -151,7 +158,10 @@ pub(crate) async fn run_tick_inner(
         });
         if let Some(fault) = fault_scenario {
             state.scenario_store.decrement_cell_fault(fault.id);
-            let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+            let _ = state
+                .cell_registry
+                .update_status(&cell_id, CellStatus::Idle)
+                .await;
             results.push(CellTickResult {
                 cell_id: cell_id.0.to_string(),
                 transition_id: None,
@@ -165,7 +175,10 @@ pub(crate) async fn run_tick_inner(
         let cell = match state.cell_registry.get(&cell_id).await {
             Ok(c) => c,
             Err(e) => {
-                let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+                let _ = state
+                    .cell_registry
+                    .update_status(&cell_id, CellStatus::Idle)
+                    .await;
                 return Err(ApiError::from(e));
             }
         };
@@ -173,7 +186,10 @@ pub(crate) async fn run_tick_inner(
         let current_state = match state.state_store.load(&cell_id).await {
             Ok(s) => s,
             Err(e) => {
-                let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+                let _ = state
+                    .cell_registry
+                    .update_status(&cell_id, CellStatus::Idle)
+                    .await;
                 return Err(ApiError::from(e));
             }
         };
@@ -182,7 +198,10 @@ pub(crate) async fn run_tick_inner(
         let wasm_bytes = match state.module_store.load(&cell.module_id).await {
             Ok(b) => b,
             Err(e) => {
-                let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+                let _ = state
+                    .cell_registry
+                    .update_status(&cell_id, CellStatus::Idle)
+                    .await;
                 return Err(ApiError::from(e));
             }
         };
@@ -193,7 +212,10 @@ pub(crate) async fn run_tick_inner(
         let inbox = match state.messaging.consume_all(&cell_id).await {
             Ok(msgs) => msgs,
             Err(e) => {
-                let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+                let _ = state
+                    .cell_registry
+                    .update_status(&cell_id, CellStatus::Idle)
+                    .await;
                 tracing::warn!(cell_id = %cell_id, error = %e, "failed to drain mailbox before tick");
                 vec![]
             }
@@ -215,11 +237,22 @@ pub(crate) async fn run_tick_inner(
         };
 
         // Apply FuelReduction scenario if active for this cell.
-        let fuel_factor = active_scenarios.iter()
+        let fuel_factor = active_scenarios
+            .iter()
             .filter_map(|s| {
-                if let azulejos_core::simulation::FailureScenario::FuelReduction { cell_id: cid, factor } = &s.scenario {
-                    if cid == &cell_id { Some(*factor) } else { None }
-                } else { None }
+                if let azulejos_core::simulation::FailureScenario::FuelReduction {
+                    cell_id: cid,
+                    factor,
+                } = &s.scenario
+                {
+                    if cid == &cell_id {
+                        Some(*factor)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             })
             .next();
         if let Some(factor) = fuel_factor {
@@ -232,7 +265,10 @@ pub(crate) async fn run_tick_inner(
         let mut result = match exec_result {
             Ok(r) => r,
             Err(e) => {
-                let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+                let _ = state
+                    .cell_registry
+                    .update_status(&cell_id, CellStatus::Idle)
+                    .await;
                 tracing::error!(cell_id = %cell_id, epoch = epoch, error = %e, "tick execution error");
                 results.push(CellTickResult {
                     cell_id: cell_id.0.to_string(),
@@ -264,7 +300,10 @@ pub(crate) async fn run_tick_inner(
                     PatchOp::Increment { key, .. } => key.as_str(),
                     PatchOp::Append { key, .. } => key.as_str(),
                 };
-                matches!(effective_permission(key), StatePermissions::None | StatePermissions::Read)
+                matches!(
+                    effective_permission(key),
+                    StatePermissions::None | StatePermissions::Read
+                )
             });
             if write_blocked {
                 tracing::warn!(
@@ -290,7 +329,10 @@ pub(crate) async fn run_tick_inner(
                 )
                 .await
             {
-                let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+                let _ = state
+                    .cell_registry
+                    .update_status(&cell_id, CellStatus::Idle)
+                    .await;
                 tracing::warn!(cell_id = %cell_id, epoch = epoch, error = %e, "tick state commit failed");
                 results.push(CellTickResult {
                     cell_id: cell_id.0.to_string(),
@@ -309,7 +351,10 @@ pub(crate) async fn run_tick_inner(
                 .map_err(|e| ApiError::internal(format!("tick post-patch digest error: {e}")))?;
         }
 
-        let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+        let _ = state
+            .cell_registry
+            .update_status(&cell_id, CellStatus::Idle)
+            .await;
 
         // Phase 3: route messages emitted by this cell.
         // For each emitted message, validate against the graph and enforce role constraints,
@@ -380,11 +425,7 @@ pub(crate) async fn run_tick_inner(
             // Phase 5: check recipient mailbox capacity before enqueuing.
             let to_cell_res = state.cell_registry.get(&msg.to).await;
             if let Ok(to_cell) = to_cell_res {
-                let current_len = state
-                    .messaging
-                    .mailbox_len(&msg.to)
-                    .await
-                    .unwrap_or(0);
+                let current_len = state.messaging.mailbox_len(&msg.to).await.unwrap_or(0);
                 if current_len >= to_cell.policy.mailbox_capacity {
                     tracing::warn!(
                         to = %msg.to,
@@ -402,12 +443,14 @@ pub(crate) async fn run_tick_inner(
             }
 
             // Phase 6: enforce channel permissions via policy engine.
-            let send_ok = state.policy_engine
+            let send_ok = state
+                .policy_engine
                 .check_channel_send(&cell.policy, &msg.channel_id)
                 .await
                 .unwrap_or(false);
             let recv_ok = if let Ok(ref to_cell) = state.cell_registry.get(&msg.to).await {
-                state.policy_engine
+                state
+                    .policy_engine
                     .check_channel_receive(&to_cell.policy, &msg.channel_id)
                     .await
                     .unwrap_or(false)
@@ -436,7 +479,9 @@ pub(crate) async fn run_tick_inner(
                 current_state: &state_before_data,
                 messages_sent_this_tick: &messages_this_tick,
             };
-            let violations = state.policy_engine.check_rules(&cell.policy, &policy_context);
+            let violations = state
+                .policy_engine
+                .check_rules(&cell.policy, &policy_context);
             let rate_limited = violations.iter().any(|v| {
                 matches!(
                     &v.rule,
@@ -459,15 +504,23 @@ pub(crate) async fn run_tick_inner(
                 continue;
             }
             // Increment per-channel counter after passing the rate limit check.
-            *messages_this_tick.entry(msg.channel_id.clone()).or_insert(0) += 1;
+            *messages_this_tick
+                .entry(msg.channel_id.clone())
+                .or_insert(0) += 1;
 
             // Check MessageDrop scenarios before delivery.
             let drop_message = active_scenarios.iter().any(|s| {
-                if let azulejos_core::simulation::FailureScenario::MessageDrop { cell_id: cid, channel_id: ch } = &s.scenario {
-                    let cell_matches = cid.as_ref().map_or(true, |c| c == &msg.from);
-                    let chan_matches = ch.as_ref().map_or(true, |c| c == &msg.channel_id);
+                if let azulejos_core::simulation::FailureScenario::MessageDrop {
+                    cell_id: cid,
+                    channel_id: ch,
+                } = &s.scenario
+                {
+                    let cell_matches = cid.as_ref().is_none_or(|c| c == &msg.from);
+                    let chan_matches = ch.as_ref().is_none_or(|c| c == &msg.channel_id);
                     cell_matches && chan_matches
-                } else { false }
+                } else {
+                    false
+                }
             });
             if drop_message {
                 dropped_this_tick.push(azulejos_core::simulation::DroppedMessage {
@@ -510,7 +563,10 @@ pub(crate) async fn run_tick_inner(
             if let Ok(neighbors) = state.graph.get_neighbors(&cell_id).await {
                 for edge in neighbors {
                     if edge.from == cell_id {
-                        if let EdgeKind::DependsOn { lifecycle_coupled: true } = edge.kind {
+                        if let EdgeKind::DependsOn {
+                            lifecycle_coupled: true,
+                        } = edge.kind
+                        {
                             let _ = state
                                 .cell_registry
                                 .update_status(&edge.to, CellStatus::Suspended)
@@ -568,17 +624,21 @@ pub(crate) async fn run_tick_inner(
 
     // Write epoch record to tick history.
     {
-        let cell_results = results.iter().map(|r| azulejos_core::simulation::CellEpochResult {
-            cell_id: r.cell_id.clone(),
-            skipped: r.skipped,
-            failed: r.status == "Failed",
-        }).collect();
+        let cell_results = results
+            .iter()
+            .map(|r| azulejos_core::simulation::CellEpochResult {
+                cell_id: r.cell_id.clone(),
+                skipped: r.skipped,
+                failed: r.status == "Failed",
+            })
+            .collect();
         let record = azulejos_core::simulation::TickEpochRecord {
             epoch,
             cell_results,
             dropped_messages: dropped_this_tick,
         };
-        state.tick_history.lock().await.push(record);
+        let mut hist = state.tick_history.lock().await;
+        hist.push(record);
     }
 
     Ok(TickResponse { epoch, results })
@@ -589,10 +649,11 @@ pub async fn get_tick_history(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Vec<azulejos_core::simulation::TickEpochRecord>>, ApiError> {
-    let limit = params.get("limit")
+    let limit = params
+        .get("limit")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(50)
         .min(500);
     let history = state.tick_history.lock().await;
-    Ok(Json(history.latest(limit).into_iter().cloned().collect()))
+    Ok(Json(history.latest(limit)))
 }

@@ -29,11 +29,7 @@ impl InMemoryAuditLog {
 
     /// Synchronous receipt lookup for use in test assertions.
     pub fn get_stored_sync(&self, transition_id: &TransitionId) -> Option<Receipt> {
-        self.receipts
-            .lock()
-            .ok()?
-            .get(transition_id)
-            .cloned()
+        self.receipts.lock().ok()?.get(transition_id).cloned()
     }
 }
 

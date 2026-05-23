@@ -39,7 +39,8 @@ pub trait CellRegistry: Send + Sync {
     async fn restore_all(&self, cells: Vec<Cell>) -> Result<()>;
 
     /// Update the policy for a cell (creates a new policy digest; old audit receipts remain valid).
-    async fn update_policy(&self, id: &CellId, policy: azulejos_core::policy::Policy) -> Result<()>;
+    async fn update_policy(&self, id: &CellId, policy: azulejos_core::policy::Policy)
+        -> Result<()>;
 }
 
 /// In-memory `CellRegistry` backed by a `RwLock<HashMap>`.
@@ -117,7 +118,11 @@ impl CellRegistry for InMemoryCellRegistry {
         Ok(())
     }
 
-    async fn update_policy(&self, id: &CellId, policy: azulejos_core::policy::Policy) -> Result<()> {
+    async fn update_policy(
+        &self,
+        id: &CellId,
+        policy: azulejos_core::policy::Policy,
+    ) -> Result<()> {
         let mut map = self.cells.write().await;
         match map.get_mut(id) {
             Some(cell) => {
@@ -224,9 +229,7 @@ impl CellRegistry for SqliteCellRegistry {
             Ok((id, mid, policy, role, status)) => {
                 deserialize_cell(&id, &mid, &policy, &role, &status)
             }
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                Err(AzulejosError::CellNotFound(id_str))
-            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => Err(AzulejosError::CellNotFound(id_str)),
             Err(e) => Err(AzulejosError::Storage(e.to_string())),
         }
     }
@@ -297,17 +300,16 @@ impl CellRegistry for SqliteCellRegistry {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
-        let status_json: String = match tx.query_row(
-            "SELECT status FROM cells WHERE id = ?",
-            [&id_str],
-            |row| row.get(0),
-        ) {
-            Ok(s) => s,
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                return Err(AzulejosError::CellNotFound(id_str));
-            }
-            Err(e) => return Err(AzulejosError::Storage(e.to_string())),
-        };
+        let status_json: String =
+            match tx.query_row("SELECT status FROM cells WHERE id = ?", [&id_str], |row| {
+                row.get(0)
+            }) {
+                Ok(s) => s,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    return Err(AzulejosError::CellNotFound(id_str));
+                }
+                Err(e) => return Err(AzulejosError::Storage(e.to_string())),
+            };
 
         let status: CellStatus = serde_json::from_str(&status_json)?;
         if status != CellStatus::Idle {
@@ -352,7 +354,11 @@ impl CellRegistry for SqliteCellRegistry {
         Ok(())
     }
 
-    async fn update_policy(&self, id: &CellId, policy: azulejos_core::policy::Policy) -> Result<()> {
+    async fn update_policy(
+        &self,
+        id: &CellId,
+        policy: azulejos_core::policy::Policy,
+    ) -> Result<()> {
         let conn = self
             .conn
             .lock()

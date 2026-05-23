@@ -77,7 +77,8 @@ pub struct SqliteModuleStore {
 impl SqliteModuleStore {
     pub fn new(conn: Arc<std::sync::Mutex<rusqlite::Connection>>) -> Result<Self> {
         {
-            let db = conn.lock()
+            let db = conn
+                .lock()
                 .map_err(|_| AzulejosError::Internal("sqlite lock poisoned".into()))?;
             db.execute_batch(
                 "CREATE TABLE IF NOT EXISTS wasm_modules (
@@ -97,7 +98,8 @@ impl ModuleStore for SqliteModuleStore {
         let conn = Arc::clone(&self.conn);
         let id_str = id.0.clone();
         tokio::task::spawn_blocking(move || {
-            let db = conn.lock()
+            let db = conn
+                .lock()
                 .map_err(|_| AzulejosError::Internal("sqlite lock poisoned".into()))?;
             db.execute(
                 "INSERT OR IGNORE INTO wasm_modules (id, bytes) VALUES (?1, ?2)",
@@ -114,7 +116,8 @@ impl ModuleStore for SqliteModuleStore {
         let conn = Arc::clone(&self.conn);
         let id_str = id.0.clone();
         tokio::task::spawn_blocking(move || {
-            let db = conn.lock()
+            let db = conn
+                .lock()
                 .map_err(|_| AzulejosError::Internal("sqlite lock poisoned".into()))?;
             let bytes: Option<Vec<u8>> = db
                 .query_row(
@@ -124,7 +127,7 @@ impl ModuleStore for SqliteModuleStore {
                 )
                 .optional()
                 .map_err(|e| AzulejosError::Internal(format!("module load: {e}")))?;
-            bytes.ok_or_else(|| AzulejosError::ModuleNotFound(id_str))
+            bytes.ok_or(AzulejosError::ModuleNotFound(id_str))
         })
         .await
         .map_err(|e| AzulejosError::Internal(format!("spawn_blocking: {e}")))?
@@ -134,7 +137,8 @@ impl ModuleStore for SqliteModuleStore {
         let conn = Arc::clone(&self.conn);
         let id_str = id.0.clone();
         tokio::task::spawn_blocking(move || {
-            let db = conn.lock()
+            let db = conn
+                .lock()
                 .map_err(|_| AzulejosError::Internal("sqlite lock poisoned".into()))?;
             let count: i64 = db
                 .query_row(

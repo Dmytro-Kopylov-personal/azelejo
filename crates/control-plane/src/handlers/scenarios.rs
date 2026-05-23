@@ -2,12 +2,12 @@ use axum::{
     extract::{Path, State},
     Json,
 };
-use std::sync::Arc;
 use std::str::FromStr;
+use std::sync::Arc;
 
-use azulejos_core::simulation::{FailureScenario, RegisteredScenario, ScenarioId};
 use crate::handlers::ApiError;
 use crate::state::AppState;
+use azulejos_core::simulation::{FailureScenario, RegisteredScenario, ScenarioId};
 
 /// `POST /scenarios`
 pub async fn create_scenario(
@@ -31,9 +31,11 @@ pub async fn get_scenario(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<RegisteredScenario>, ApiError> {
-    let sid = ScenarioId::from_str(&id)
-        .map_err(|_| ApiError::bad_request("invalid scenario id"))?;
-    state.scenario_store.get(sid)
+    let sid =
+        ScenarioId::from_str(&id).map_err(|_| ApiError::bad_request("invalid scenario id"))?;
+    state
+        .scenario_store
+        .get(sid)
         .map(Json)
         .ok_or_else(|| ApiError::not_found("scenario not found"))
 }
@@ -43,8 +45,8 @@ pub async fn delete_scenario(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let sid = ScenarioId::from_str(&id)
-        .map_err(|_| ApiError::bad_request("invalid scenario id"))?;
+    let sid =
+        ScenarioId::from_str(&id).map_err(|_| ApiError::bad_request("invalid scenario id"))?;
     if state.scenario_store.remove(sid) {
         Ok(axum::http::StatusCode::NO_CONTENT)
     } else {

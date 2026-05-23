@@ -2,7 +2,6 @@ use azulejos_core::error::Result;
 use azulejos_core::ids::ChannelId;
 use azulejos_core::policy::{Policy, PolicyRule};
 use azulejos_core::state::StateValue;
-use std::collections::BTreeMap;
 
 use crate::{PolicyEvalContext, PolicyViolation};
 
@@ -12,7 +11,11 @@ pub struct DefaultPolicyEngine;
 impl crate::PolicyEngine for DefaultPolicyEngine {
     async fn check_channel_send(&self, policy: &Policy, channel: &ChannelId) -> Result<bool> {
         // channel_capabilities take precedence over rules and allowed_channels
-        if let Some(cap) = policy.channel_capabilities.iter().find(|c| &c.channel_id == channel) {
+        if let Some(cap) = policy
+            .channel_capabilities
+            .iter()
+            .find(|c| &c.channel_id == channel)
+        {
             return Ok(cap.can_send);
         }
         // Explicit deny overrides everything
@@ -39,7 +42,11 @@ impl crate::PolicyEngine for DefaultPolicyEngine {
 
     async fn check_channel_receive(&self, policy: &Policy, channel: &ChannelId) -> Result<bool> {
         // channel_capabilities take precedence over rules and allowed_channels
-        if let Some(cap) = policy.channel_capabilities.iter().find(|c| &c.channel_id == channel) {
+        if let Some(cap) = policy
+            .channel_capabilities
+            .iter()
+            .find(|c| &c.channel_id == channel)
+        {
             return Ok(cap.can_receive);
         }
         // Explicit deny overrides everything

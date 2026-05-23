@@ -3,10 +3,10 @@
 //! Each test drives the full axum Router via `tower::ServiceExt::oneshot`.
 //! All tests are isolated with their own `:memory:` SQLite database.
 
+use audit::sqlite::SqliteAuditLog;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use audit::sqlite::SqliteAuditLog;
-use azulejos_core::{Policy};
+use azulejos_core::Policy;
 use control_plane::{router, state::AppState};
 use graph::store::SqlitePetgraphStore;
 use http_body_util::BodyExt;
@@ -54,8 +54,8 @@ fn make_app() -> axum::Router {
         epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
-        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
+        scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
     router::build(state)
@@ -168,7 +168,10 @@ async fn test_tick_single_cell_ok() {
     assert_eq!(result["cell_id"].as_str().unwrap(), cell_id);
     assert!(!result["skipped"].as_bool().unwrap());
     // transition_id is Some(String) for executed cells
-    assert!(result["transition_id"].is_string(), "transition_id must be present for executed cells");
+    assert!(
+        result["transition_id"].is_string(),
+        "transition_id must be present for executed cells"
+    );
     // Status field should contain "Ok"
     assert!(
         result["status"].as_str().unwrap().contains("Ok"),
@@ -220,8 +223,12 @@ async fn test_tick_multiple_ticks_distinct_transitions() {
     let (_, b1) = post_tick(&app).await;
     let (_, b2) = post_tick(&app).await;
 
-    let tid1 = b1["results"][0]["transition_id"].as_str().expect("transition_id must be Some");
-    let tid2 = b2["results"][0]["transition_id"].as_str().expect("transition_id must be Some");
+    let tid1 = b1["results"][0]["transition_id"]
+        .as_str()
+        .expect("transition_id must be Some");
+    let tid2 = b2["results"][0]["transition_id"]
+        .as_str()
+        .expect("transition_id must be Some");
     assert_ne!(tid1, tid2, "each tick must produce a unique transition_id");
 }
 
@@ -244,8 +251,14 @@ async fn test_tick_multiple_cells() {
         .iter()
         .map(|r| r["cell_id"].as_str().unwrap())
         .collect();
-    assert!(cell_ids.contains(&cell_id_a.as_str()), "cell A missing from results");
-    assert!(cell_ids.contains(&cell_id_b.as_str()), "cell B missing from results");
+    assert!(
+        cell_ids.contains(&cell_id_a.as_str()),
+        "cell A missing from results"
+    );
+    assert!(
+        cell_ids.contains(&cell_id_b.as_str()),
+        "cell B missing from results"
+    );
     for result in results {
         assert!(!result["skipped"].as_bool().unwrap());
         assert!(result["status"].as_str().unwrap().contains("Ok"));
@@ -283,7 +296,10 @@ async fn test_tick_audit_trace() {
     assert!(receipt["state_after_digest"].is_string());
     assert!(receipt["input_digest"].is_string());
     assert!(receipt["output_digest"].is_string());
-    assert!(receipt["policy_digest"].is_string(), "policy_digest must be present in tick receipt");
+    assert!(
+        receipt["policy_digest"].is_string(),
+        "policy_digest must be present in tick receipt"
+    );
 }
 
 /// Tick with no registered cells (graph is empty) returns empty results and epoch=1.
@@ -319,10 +335,18 @@ async fn test_tick_topo_order_with_edge() {
         )
         .await
         .unwrap();
-    assert_eq!(edge_resp.status(), StatusCode::CREATED, "edge must be created");
+    assert_eq!(
+        edge_resp.status(),
+        StatusCode::CREATED,
+        "edge must be created"
+    );
 
     let (status, body) = post_tick(&app).await;
-    assert_eq!(status, StatusCode::OK, "tick must succeed with edge: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "tick must succeed with edge: {body}"
+    );
     assert_eq!(body["epoch"], 1);
 
     let results = body["results"].as_array().unwrap();
@@ -342,4 +366,34 @@ async fn test_tick_topo_order_with_edge() {
         assert!(!result["skipped"].as_bool().unwrap());
         assert!(result["status"].as_str().unwrap().contains("Ok"));
     }
+}
+
+/// SQLite-backed store: `GET /cells/:id/state/history` returns at least one revision after a tick.
+#[tokio::test]
+async fn test_get_cell_state_history_after_tick() {
+    let app = make_app();
+    let module_id = upload_module(&app).await;
+    let cell_id = create_cell(&app, &module_id).await;
+
+    let (tick_status, _) = post_tick(&app).await;
+    assert_eq!(tick_status, StatusCode::OK);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/cells/{cell_id}/state/history"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = collect_json(resp.into_body()).await;
+    let arr = body.as_array().unwrap();
+    assert!(
+        !arr.is_empty(),
+        "SQLite StateStore persists revision history: {body}"
+    );
 }

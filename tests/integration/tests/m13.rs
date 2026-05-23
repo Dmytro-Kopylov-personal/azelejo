@@ -4,9 +4,9 @@
 //! population, MessageDrop scenario, CellFault scenario, and FuelReduction.
 //! Each test uses an isolated `:memory:` SQLite database via `make_app()`.
 
+use audit::sqlite::SqliteAuditLog;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use audit::sqlite::SqliteAuditLog;
 use azulejos_core::Policy;
 use control_plane::{router, state::AppState};
 use graph::store::SqlitePetgraphStore;
@@ -55,13 +55,9 @@ fn make_app() -> axum::Router {
         epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history: Arc::new(tokio::sync::Mutex::new(
-            control_plane::tick_history::TickHistory::new(),
-        )),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
         scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
-        invariant_store: Arc::new(
-            control_plane::invariant_store::InMemoryInvariantStore::new(),
-        ),
+        invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
     router::build(state)
 }
@@ -194,8 +190,14 @@ async fn test_register_and_list_scenarios() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "POST /scenarios must return 201: {body}");
-    let scenario_id = body["id"].as_str().expect("registered scenario must have an id field");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "POST /scenarios must return 201: {body}"
+    );
+    let scenario_id = body["id"]
+        .as_str()
+        .expect("registered scenario must have an id field");
 
     let resp = app
         .clone()
@@ -210,7 +212,9 @@ async fn test_register_and_list_scenarios() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let list = collect_json(resp.into_body()).await;
-    let arr = list.as_array().expect("GET /scenarios must return an array");
+    let arr = list
+        .as_array()
+        .expect("GET /scenarios must return an array");
     let found = arr.iter().any(|s| s["id"].as_str() == Some(scenario_id));
     assert!(found, "registered scenario must appear in list: {list}");
 }
@@ -243,7 +247,11 @@ async fn test_get_scenario_by_id() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "GET /scenarios/:id must return 200");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "GET /scenarios/:id must return 200"
+    );
     let fetched = collect_json(resp.into_body()).await;
     assert_eq!(
         fetched["id"].as_str(),
@@ -285,7 +293,11 @@ async fn test_delete_scenario() {
         )
         .await
         .unwrap();
-    assert_eq!(resp1.status(), StatusCode::NO_CONTENT, "first DELETE must return 204");
+    assert_eq!(
+        resp1.status(),
+        StatusCode::NO_CONTENT,
+        "first DELETE must return 204"
+    );
 
     let resp2 = app
         .clone()
@@ -298,7 +310,11 @@ async fn test_delete_scenario() {
         )
         .await
         .unwrap();
-    assert_eq!(resp2.status(), StatusCode::NOT_FOUND, "second DELETE must return 404");
+    assert_eq!(
+        resp2.status(),
+        StatusCode::NOT_FOUND,
+        "second DELETE must return 404"
+    );
 }
 
 /// GET /scenarios/<random-uuid> must return 404.
@@ -318,7 +334,11 @@ async fn test_get_nonexistent_scenario() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "nonexistent scenario must return 404");
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "nonexistent scenario must return 404"
+    );
 }
 
 /// After three ticks, GET /tick-history returns ≥3 entries each with an `epoch` field.
@@ -372,16 +392,29 @@ async fn test_message_drop_scenario_records_dropped() {
         }),
     )
     .await;
-    assert_eq!(reg_status, StatusCode::CREATED, "MessageDrop scenario must register with 201");
+    assert_eq!(
+        reg_status,
+        StatusCode::CREATED,
+        "MessageDrop scenario must register with 201"
+    );
 
     let (tick_status, _) = post_tick(&app).await;
-    assert_eq!(tick_status, StatusCode::OK, "tick with active MessageDrop must succeed");
+    assert_eq!(
+        tick_status,
+        StatusCode::OK,
+        "tick with active MessageDrop must succeed"
+    );
 
     let (hist_status, hist_body) = get_tick_history(&app, Some(1)).await;
     assert_eq!(hist_status, StatusCode::OK);
-    let entries = hist_body.as_array().expect("tick-history must be a JSON array");
+    let entries = hist_body
+        .as_array()
+        .expect("tick-history must be a JSON array");
     assert_eq!(entries.len(), 1, "limit=1 must return exactly 1 entry");
-    assert!(entries[0]["epoch"].is_number(), "history entry must have epoch field");
+    assert!(
+        entries[0]["epoch"].is_number(),
+        "history entry must have epoch field"
+    );
     assert!(
         entries[0]["dropped_messages"].is_array(),
         "history entry must have dropped_messages array"
@@ -410,7 +443,11 @@ async fn test_cell_fault_scenario_marks_failed() {
 
     // Tick 1: cell must be marked Failed, not skipped.
     let (tick_status, tick_body) = post_tick(&app).await;
-    assert_eq!(tick_status, StatusCode::OK, "tick must succeed: {tick_body}");
+    assert_eq!(
+        tick_status,
+        StatusCode::OK,
+        "tick must succeed: {tick_body}"
+    );
     let results = tick_body["results"].as_array().unwrap();
     let cell_result = results
         .iter()
@@ -487,7 +524,11 @@ async fn test_fuel_reduction_scenario() {
         }),
     )
     .await;
-    assert_eq!(reg_status, StatusCode::CREATED, "FuelReduction scenario must register");
+    assert_eq!(
+        reg_status,
+        StatusCode::CREATED,
+        "FuelReduction scenario must register"
+    );
 
     let (tick_status, tick_body) = post_tick(&app).await;
     assert_eq!(

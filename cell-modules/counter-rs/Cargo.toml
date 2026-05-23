@@ -2,6 +2,7 @@
 name = "counter-rs"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "Example Azulejos cell module — dynamic counter (Rust cdylib → WASM)"
 
 # ── Build as a WASM shared library ──────────────────────────────────────────

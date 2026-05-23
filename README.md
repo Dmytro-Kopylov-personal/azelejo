@@ -37,6 +37,51 @@ Current focus:
 | [docs/architecture.md](docs/architecture.md) | Architecture whitepaper — concepts, execution model, trust model |
 | [docs/roadmap.md](docs/roadmap.md) | Strategic roadmap — phases, priorities, design principles, success criteria |
 
+### Model Context Protocol (MCP)
+
+The `azulejos-mcp` crate is a **stdio** [Model Context Protocol](https://modelcontextprotocol.io/) server for LLM-assisted workflows. Tools create isolated sandboxes (SQLite catalog + full control-plane in-process): module upload, cells, invoke, ticks, snapshots, transition receipts, and bundled doc excerpts.
+
+**Durable sandboxes:** set `AZULEJOS_MCP_SANDBOX_DATA` to a writable directory. Each session writes `{session_id}.db` (SQLite WAL) with catalog, WASM blobs, snapshots, **tick epoch history**, **failure scenarios**, and **invariants** in the same file. Beside it: `{session_id}.meta.json` (label + `created_at`) and `{session_id}.sandbox.lock` holding an exclusive OS lock so **only one MCP process attaches** that DB — a rescanned directory skips `.db` files whose lock is already held. Creating a sandbox also fails cleanly if something else owns the lock. `sandbox_destroy` deletes the `.db`, meta, and lock sidecar after releasing the lock.
+
+**Ephemeral (default):** if the variable is unset, sandboxes use in-memory SQLite and disappear when the process exits.
+
+In-memory **Wasmtime** JIT cache is always per process; WASM **bytes** and the cell/graph/audit catalog survive restarts only when stored in the session DB (durable mode).
+
+Run from the repository root:
+
+```bash
+cargo run -p azulejos-mcp
+```
+
+Keep **stdout** dedicated to MCP JSON-RPC. Logs use **stderr** only.
+
+Optional: append each JSON-RPC **request/response pair** (large fields truncated) to a **file-backed SQLite** database:
+
+```bash
+export AZULEJOS_MCP_AUDIT_DB=/tmp/azulejos-mcp-audit.db
+cargo run -p azulejos-mcp
+```
+
+That persists an MCP **traffic** audit trail across restarts (separate from the sandbox DB).
+
+To persist **sandbox state** itself, use **`AZULEJOS_MCP_SANDBOX_DATA`** (see above) instead.
+
+Example Cursor-style server snippet (adapt `cwd` and config location to your client):
+
+```json
+{
+  "mcpServers": {
+    "azulejos": {
+      "command": "cargo",
+      "args": ["run", "-p", "azulejos-mcp", "--quiet"],
+      "cwd": "/absolute/path/to/azelejo"
+    }
+  }
+}
+```
+
+HTTP-backed tools return JSON with `http_status` and `body`; protocol or validation failures return `{ "error": "..." }`.
+
 ---
 
 ## Goals
@@ -402,6 +447,8 @@ If that works cleanly, the project has a solid foundation.
 
 ## License / notes
 
-TBD.
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
 ---

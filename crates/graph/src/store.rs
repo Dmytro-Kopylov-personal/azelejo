@@ -80,9 +80,7 @@ impl SqlitePetgraphStore {
 
             let edge_rows: Vec<(String, String, String)> = {
                 let mut stmt = conn
-                    .prepare(
-                        "SELECT id, from_cell, to_cell FROM graph_edges WHERE active=1",
-                    )
+                    .prepare("SELECT id, from_cell, to_cell FROM graph_edges WHERE active=1")
                     .map_err(|e| AzulejosError::Storage(e.to_string()))?;
                 let rows = stmt
                     .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
@@ -97,8 +95,14 @@ impl SqlitePetgraphStore {
 
         // Phase 2: populate in-memory graph (conn lock already released).
         let mut graph = self.graph.write().map_err(|e| lock_err("graph", e))?;
-        let mut node_index = self.node_index.write().map_err(|e| lock_err("node_index", e))?;
-        let mut edge_index = self.edge_index.write().map_err(|e| lock_err("edge_index", e))?;
+        let mut node_index = self
+            .node_index
+            .write()
+            .map_err(|e| lock_err("node_index", e))?;
+        let mut edge_index = self
+            .edge_index
+            .write()
+            .map_err(|e| lock_err("edge_index", e))?;
 
         for cell_id_str in node_rows {
             let cell_id = match parse_cell_id(&cell_id_str) {
@@ -135,9 +139,7 @@ impl SqlitePetgraphStore {
                 }
             };
 
-            if let (Some(&from_idx), Some(&to_idx)) =
-                (node_index.get(&from), node_index.get(&to))
-            {
+            if let (Some(&from_idx), Some(&to_idx)) = (node_index.get(&from), node_index.get(&to)) {
                 let eidx = graph.add_edge(from_idx, to_idx, edge_id.clone());
                 edge_index.insert(edge_id, eidx);
             } else {
@@ -166,7 +168,10 @@ impl crate::GraphStore for SqlitePetgraphStore {
 
         // Mirror into petgraph if not already present.
         let mut graph = self.graph.write().map_err(|e| lock_err("graph", e))?;
-        let mut node_index = self.node_index.write().map_err(|e| lock_err("node_index", e))?;
+        let mut node_index = self
+            .node_index
+            .write()
+            .map_err(|e| lock_err("node_index", e))?;
         if !node_index.contains_key(cell_id) {
             let idx = graph.add_node(cell_id.clone());
             node_index.insert(cell_id.clone(), idx);
@@ -223,11 +228,15 @@ impl crate::GraphStore for SqlitePetgraphStore {
 
         // Mirror into petgraph.
         let mut graph = self.graph.write().map_err(|e| lock_err("graph", e))?;
-        let node_index = self.node_index.read().map_err(|e| lock_err("node_index", e))?;
-        let mut edge_index = self.edge_index.write().map_err(|e| lock_err("edge_index", e))?;
-        if let (Some(&from_idx), Some(&to_idx)) =
-            (node_index.get(&from), node_index.get(&to))
-        {
+        let node_index = self
+            .node_index
+            .read()
+            .map_err(|e| lock_err("node_index", e))?;
+        let mut edge_index = self
+            .edge_index
+            .write()
+            .map_err(|e| lock_err("edge_index", e))?;
+        if let (Some(&from_idx), Some(&to_idx)) = (node_index.get(&from), node_index.get(&to)) {
             let eidx = graph.add_edge(from_idx, to_idx, edge_id.clone());
             edge_index.insert(edge_id.clone(), eidx);
         } else {
@@ -260,7 +269,10 @@ impl crate::GraphStore for SqlitePetgraphStore {
 
         // Remove from petgraph; StableDiGraph leaves other indices intact.
         let mut graph = self.graph.write().map_err(|e| lock_err("graph", e))?;
-        let mut edge_index = self.edge_index.write().map_err(|e| lock_err("edge_index", e))?;
+        let mut edge_index = self
+            .edge_index
+            .write()
+            .map_err(|e| lock_err("edge_index", e))?;
         if let Some(eidx) = edge_index.remove(edge_id) {
             graph.remove_edge(eidx);
         }
@@ -292,7 +304,9 @@ impl crate::GraphStore for SqlitePetgraphStore {
             .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
         let rows: Vec<(String, String)> = stmt
-            .query_map(params![from_str, to_str], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map(params![from_str, to_str], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .map_err(|e| AzulejosError::Storage(e.to_string()))?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| AzulejosError::Storage(e.to_string()))?;
@@ -301,7 +315,11 @@ impl crate::GraphStore for SqlitePetgraphStore {
             let kind: EdgeKind = serde_json::from_str(&kind_json)?;
             let is_direct = edge_from_str == from_str;
 
-            if let EdgeKind::MessageChannel { channels, direction } = kind {
+            if let EdgeKind::MessageChannel {
+                channels,
+                direction,
+            } = kind
+            {
                 if is_direct && channels.contains(channel) {
                     return Ok(true);
                 }
@@ -340,7 +358,10 @@ impl crate::GraphStore for SqlitePetgraphStore {
 
     async fn topological_order(&self) -> Result<Vec<CellId>> {
         let graph = self.graph.read().map_err(|e| lock_err("graph", e))?;
-        let node_index = self.node_index.read().map_err(|e| lock_err("node_index", e))?;
+        let node_index = self
+            .node_index
+            .read()
+            .map_err(|e| lock_err("node_index", e))?;
 
         // Build a reverse lookup: NodeIndex → CellId
         let index_to_cell: HashMap<petgraph::stable_graph::NodeIndex, CellId> = node_index
@@ -391,10 +412,8 @@ impl crate::GraphStore for SqlitePetgraphStore {
     ) -> Result<()> {
         {
             let conn = self.conn.lock().map_err(conn_err)?;
-            conn.execute_batch(
-                "DELETE FROM graph_nodes; DELETE FROM graph_edges;",
-            )
-            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+            conn.execute_batch("DELETE FROM graph_nodes; DELETE FROM graph_edges;")
+                .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
             for node in &nodes {
                 let cell_id_str = node.cell_id.0.to_string();
@@ -423,8 +442,14 @@ impl crate::GraphStore for SqlitePetgraphStore {
         // Rebuild the in-memory petgraph index from scratch.
         {
             let mut graph = self.graph.write().map_err(|e| lock_err("graph", e))?;
-            let mut node_index = self.node_index.write().map_err(|e| lock_err("node_index", e))?;
-            let mut edge_index = self.edge_index.write().map_err(|e| lock_err("edge_index", e))?;
+            let mut node_index = self
+                .node_index
+                .write()
+                .map_err(|e| lock_err("node_index", e))?;
+            let mut edge_index = self
+                .edge_index
+                .write()
+                .map_err(|e| lock_err("edge_index", e))?;
 
             *graph = petgraph::stable_graph::StableDiGraph::new();
             node_index.clear();
@@ -549,4 +574,3 @@ impl crate::GraphStore for InMemoryGraphStore {
         Ok(())
     }
 }
-

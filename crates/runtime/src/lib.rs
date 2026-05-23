@@ -63,5 +63,6 @@ pub trait WasmRuntime: Send + Sync {
     async fn execute(&self, input: TransitionInput, wasm: &[u8]) -> Result<TransitionResult>;
 }
 
+pub mod determinism;
 pub mod engine;
 pub mod module_store;

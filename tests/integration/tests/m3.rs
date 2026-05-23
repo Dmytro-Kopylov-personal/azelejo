@@ -8,9 +8,9 @@
 //! The key property under test: every successful invocation produces an
 //! audit record and a receipt with correct content-addressed digests.
 
+use audit::memory::InMemoryAuditLog;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use audit::memory::InMemoryAuditLog;
 use azulejos_core::{CreateCellRequest, ModuleId, NodeRole, Policy};
 use control_plane::{router, state::AppState};
 use graph::store::InMemoryGraphStore;
@@ -66,19 +66,19 @@ fn make_app() -> axum::Router {
 fn make_app_with_audit() -> (axum::Router, Arc<InMemoryAuditLog>) {
     let audit = Arc::new(InMemoryAuditLog::new());
     let state = Arc::new(AppState {
-        runtime:       Arc::new(WasmtimeEngine::new().unwrap()),
-        state_store:   Arc::new(InMemoryStateStore::new()),
-        module_store:  Arc::new(InMemoryModuleStore::new()),
+        runtime: Arc::new(WasmtimeEngine::new().unwrap()),
+        state_store: Arc::new(InMemoryStateStore::new()),
+        module_store: Arc::new(InMemoryModuleStore::new()),
         cell_registry: Arc::new(InMemoryCellRegistry::new()),
-        graph:         Arc::new(InMemoryGraphStore),
-        messaging:     Arc::new(InProcessMessaging::new()),
-        audit:         Arc::clone(&audit) as Arc<dyn audit::AuditLog>,
+        graph: Arc::new(InMemoryGraphStore),
+        messaging: Arc::new(InProcessMessaging::new()),
+        audit: Arc::clone(&audit) as Arc<dyn audit::AuditLog>,
         policy_engine: Arc::new(policy::engine::DefaultPolicyEngine),
-        epoch:         Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        tick_lock:      Arc::new(tokio::sync::Mutex::new(())),
+        epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
-        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
+        scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
     (router::build(state), audit)
@@ -110,9 +110,9 @@ async fn post_module(app: &axum::Router, wasm: Vec<u8>) -> (StatusCode, serde_js
 
 async fn post_cell(app: &axum::Router, module_id: &str) -> (StatusCode, serde_json::Value) {
     let req = CreateCellRequest {
-        module_id:     ModuleId(module_id.to_string()),
-        policy:        Policy::default_worker().unwrap(),
-        role:          NodeRole::Worker,
+        module_id: ModuleId(module_id.to_string()),
+        policy: Policy::default_worker().unwrap(),
+        role: NodeRole::Worker,
         initial_state: None,
     };
     let resp = app
@@ -171,7 +171,10 @@ async fn test_invoke_response_contains_receipt() {
     let (status, body) = post_invoke(&app, &cell_id).await;
 
     assert_eq!(status, StatusCode::OK, "unexpected HTTP status: {body}");
-    assert!(body["transition"].is_object(), "missing 'transition' key: {body}");
+    assert!(
+        body["transition"].is_object(),
+        "missing 'transition' key: {body}"
+    );
     assert!(body["receipt"].is_object(), "missing 'receipt' key: {body}");
 }
 
@@ -183,7 +186,7 @@ async fn test_receipt_transition_id_matches_transition() {
     let (_, body) = post_invoke(&app, &cell_id).await;
 
     let transition_id = body["transition"]["transition_id"].as_str().unwrap();
-    let receipt_tid   = body["receipt"]["transition_id"].as_str().unwrap();
+    let receipt_tid = body["receipt"]["transition_id"].as_str().unwrap();
     assert_eq!(
         receipt_tid, transition_id,
         "receipt.transition_id must equal transition.transition_id"
@@ -213,7 +216,7 @@ async fn test_receipt_state_before_and_after_differ_after_patch() {
     let (_, body) = post_invoke(&app, &cell_id).await;
 
     let before = body["receipt"]["state_before_digest"].as_str().unwrap();
-    let after  = body["receipt"]["state_after_digest"].as_str().unwrap();
+    let after = body["receipt"]["state_after_digest"].as_str().unwrap();
     assert_ne!(
         before, after,
         "state must change when a Set op is applied: before={before} after={after}"
@@ -228,7 +231,7 @@ async fn test_receipt_state_before_equals_after_on_empty_patch() {
     let (_, body) = post_invoke(&app, &cell_id).await;
 
     let before = body["receipt"]["state_before_digest"].as_str().unwrap();
-    let after  = body["receipt"]["state_after_digest"].as_str().unwrap();
+    let after = body["receipt"]["state_after_digest"].as_str().unwrap();
     assert_eq!(
         before, after,
         "state must not change when patch is empty: before={before} after={after}"
@@ -264,8 +267,8 @@ async fn test_audit_record_stored_for_successful_invoke() {
     let (_, body) = post_invoke(&app, &cell_id).await;
 
     let response_tid = body["receipt"]["transition_id"].as_str().unwrap();
-    let transition_uuid = uuid::Uuid::parse_str(response_tid)
-        .expect("transition_id must be a valid UUID");
+    let transition_uuid =
+        uuid::Uuid::parse_str(response_tid).expect("transition_id must be a valid UUID");
     let transition_id = azulejos_core::TransitionId(transition_uuid);
 
     let stored = audit

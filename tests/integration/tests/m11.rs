@@ -4,9 +4,9 @@
 //! lifecycle suspend/restart/terminate, policy GET/PUT, and error cases for
 //! invalid lifecycle transitions and nonexistent cells.
 
+use audit::sqlite::SqliteAuditLog;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use audit::sqlite::SqliteAuditLog;
 use azulejos_core::graph::{EdgeDirection, EdgeKind};
 use azulejos_core::ids::ChannelId;
 use azulejos_core::policy::{ChannelCapability, Policy, PolicyRule, PolicySpec, StatePermissions};
@@ -57,8 +57,8 @@ fn make_app() -> axum::Router {
         epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
-        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
+        scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
     router::build(state)
@@ -146,7 +146,11 @@ async fn add_message_channel_edge(app: &axum::Router, from: &str, to: &str, chan
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED, "add_message_channel_edge must return 201");
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "add_message_channel_edge must return 201"
+    );
 }
 
 /// POST /messages; returns (status, body).
@@ -299,7 +303,9 @@ async fn test_channel_receive_blocked_by_policy() {
         allowed_channels: vec![],
         state_permissions: StatePermissions::ReadWrite,
         allowed_effects: vec![],
-        rules: vec![PolicyRule::ChannelDeny { channel: ch1.clone() }],
+        rules: vec![PolicyRule::ChannelDeny {
+            channel: ch1.clone(),
+        }],
         channel_capabilities: vec![],
         state_key_permissions: vec![],
     })
@@ -310,7 +316,11 @@ async fn test_channel_receive_blocked_by_policy() {
     add_message_channel_edge(&app, &sender_id, &receiver_id, "ch1").await;
 
     let (status, _body) = post_message(&app, &sender_id, &receiver_id, "ch1").await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "receiver with ChannelDeny rule must block");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "receiver with ChannelDeny rule must block"
+    );
 }
 
 /// Sender with can_send=true / can_receive=false on ch1, receiver with allowed_channels=[ch1]:
@@ -377,10 +387,16 @@ async fn test_lifecycle_suspend_endpoint() {
 
     let (status, body) = post_lifecycle(&app, &cell_id, "suspend").await;
     assert_eq!(status, StatusCode::OK, "suspend must return 200");
-    assert_eq!(body["status"], "Suspended", "response body must have status=Suspended");
+    assert_eq!(
+        body["status"], "Suspended",
+        "response body must have status=Suspended"
+    );
 
     let (_, cell_body) = get_cell(&app, &cell_id).await;
-    assert_eq!(cell_body["status"], "Suspended", "GET /cells/:id must reflect Suspended status");
+    assert_eq!(
+        cell_body["status"], "Suspended",
+        "GET /cells/:id must reflect Suspended status"
+    );
 }
 
 /// Suspend then restart returns 200 and the cell status is "Idle".
@@ -411,7 +427,11 @@ async fn test_lifecycle_terminate_endpoint() {
 
     // Second call: cell is already Terminated but still registered, so get() succeeds.
     let (status2, body2) = post_lifecycle(&app, &cell_id, "terminate").await;
-    assert_eq!(status2, StatusCode::OK, "second terminate must be idempotent (200)");
+    assert_eq!(
+        status2,
+        StatusCode::OK,
+        "second terminate must be idempotent (200)"
+    );
     assert_eq!(body2["status"], "Terminated");
 }
 
@@ -426,7 +446,11 @@ async fn test_lifecycle_restart_terminated_fails() {
     assert_eq!(s, StatusCode::OK);
 
     let (status, _) = post_lifecycle(&app, &cell_id, "restart").await;
-    assert_eq!(status, StatusCode::CONFLICT, "restart of Terminated cell must return 409");
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "restart of Terminated cell must return 409"
+    );
 }
 
 /// GET /cells/:id/policy returns 200 with required fields.
@@ -437,9 +461,16 @@ async fn test_policy_get_endpoint() {
     let cell_id = create_cell(&app, &module_id).await;
 
     let (status, body) = get_cell_policy(&app, &cell_id).await;
-    assert_eq!(status, StatusCode::OK, "GET /cells/:id/policy must return 200");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET /cells/:id/policy must return 200"
+    );
 
-    assert!(body["memory_limit_bytes"].is_number(), "must have memory_limit_bytes");
+    assert!(
+        body["memory_limit_bytes"].is_number(),
+        "must have memory_limit_bytes"
+    );
     assert!(body["fuel_limit"].is_number(), "must have fuel_limit");
     assert!(body["digest"].is_string(), "must have digest");
 }
@@ -470,8 +501,15 @@ async fn test_policy_update_endpoint() {
     };
 
     let (status, put_body) = put_cell_policy(&app, &cell_id, &new_spec).await;
-    assert_eq!(status, StatusCode::OK, "PUT /cells/:id/policy must return 200");
-    assert!(put_body["digest"].is_string(), "PUT response must contain digest");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "PUT /cells/:id/policy must return 200"
+    );
+    assert!(
+        put_body["digest"].is_string(),
+        "PUT response must contain digest"
+    );
     assert_ne!(
         put_body["digest"].as_str().unwrap(),
         original_digest,
@@ -498,7 +536,11 @@ async fn test_suspend_terminated_fails() {
     assert_eq!(s, StatusCode::OK);
 
     let (status, _) = post_lifecycle(&app, &cell_id, "suspend").await;
-    assert_eq!(status, StatusCode::CONFLICT, "suspend of Terminated cell must return 409");
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "suspend of Terminated cell must return 409"
+    );
 }
 
 /// Lifecycle operations on a nonexistent cell must return 404.
@@ -508,5 +550,9 @@ async fn test_lifecycle_nonexistent_cell() {
     let fake_id = uuid::Uuid::new_v4().to_string();
 
     let (status, _) = post_lifecycle(&app, &fake_id, "suspend").await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "suspend on nonexistent cell must return 404");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "suspend on nonexistent cell must return 404"
+    );
 }

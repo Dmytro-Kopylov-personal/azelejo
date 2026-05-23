@@ -5,9 +5,9 @@
 //! Each test drives the full axum Router via `tower::ServiceExt::oneshot`.
 //! All tests are isolated with their own `:memory:` SQLite database.
 
+use audit::sqlite::SqliteAuditLog;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use audit::sqlite::SqliteAuditLog;
 use azulejos_core::Policy;
 use control_plane::{router, state::AppState};
 use graph::store::SqlitePetgraphStore;
@@ -56,8 +56,8 @@ fn make_app() -> axum::Router {
         epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
-        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
+        scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
     router::build(state)
@@ -141,7 +141,11 @@ async fn take_snapshot(app: &axum::Router) -> serde_json::Value {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED, "take_snapshot must return 201");
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "take_snapshot must return 201"
+    );
     collect_json(resp.into_body()).await
 }
 
@@ -217,7 +221,11 @@ async fn test_replay_zero_steps_rejected() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::BAD_REQUEST, "steps=0 must be rejected with 400");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "steps=0 must be rejected with 400"
+    );
 }
 
 /// `POST /replay` with steps=101 (exceeds MAX_REPLAY_STEPS=100) must return 400.
@@ -233,7 +241,11 @@ async fn test_replay_too_many_steps_rejected() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::BAD_REQUEST, "steps=101 must be rejected with 400");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "steps=101 must be rejected with 400"
+    );
 }
 
 /// `POST /replay` with a random UUID that doesn't match any snapshot returns 404.
@@ -248,7 +260,11 @@ async fn test_replay_invalid_snapshot_id() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::NOT_FOUND, "unknown snapshot_id must return 404");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "unknown snapshot_id must return 404"
+    );
 }
 
 /// Replay with steps=3: take snapshot at epoch 0, replay 3 steps, verify
@@ -299,17 +315,38 @@ async fn test_replay_response_structure() {
     assert_eq!(status, StatusCode::OK);
 
     // All required fields must be present.
-    assert!(resp["snapshot_id"].is_string(), "snapshot_id must be a string");
-    assert!(resp["started_at_epoch"].is_number(), "started_at_epoch must be a number");
-    assert!(resp["steps_requested"].is_number(), "steps_requested must be a number");
-    assert!(resp["completed_steps"].is_number(), "completed_steps must be a number");
-    assert!(resp["final_epoch"].is_number(), "final_epoch must be a number");
-    assert!(resp["tick_results"].is_array(), "tick_results must be an array");
+    assert!(
+        resp["snapshot_id"].is_string(),
+        "snapshot_id must be a string"
+    );
+    assert!(
+        resp["started_at_epoch"].is_number(),
+        "started_at_epoch must be a number"
+    );
+    assert!(
+        resp["steps_requested"].is_number(),
+        "steps_requested must be a number"
+    );
+    assert!(
+        resp["completed_steps"].is_number(),
+        "completed_steps must be a number"
+    );
+    assert!(
+        resp["final_epoch"].is_number(),
+        "final_epoch must be a number"
+    );
+    assert!(
+        resp["tick_results"].is_array(),
+        "tick_results must be an array"
+    );
 
     // Values must be consistent.
     assert_eq!(resp["steps_requested"].as_u64().unwrap(), 2);
     assert_eq!(resp["completed_steps"].as_u64().unwrap(), 2);
-    assert_eq!(resp["started_at_epoch"].as_u64().unwrap(), meta["epoch"].as_u64().unwrap());
+    assert_eq!(
+        resp["started_at_epoch"].as_u64().unwrap(),
+        meta["epoch"].as_u64().unwrap()
+    );
     assert_eq!(
         resp["snapshot_id"].as_str().unwrap(),
         snapshot_id,

@@ -19,19 +19,21 @@ async fn main() -> anyhow::Result<()> {
     let conn = Arc::new(std::sync::Mutex::new(conn));
 
     let state = Arc::new(control_plane::state::AppState {
-        runtime:        Arc::new(runtime::engine::WasmtimeEngine::new()?),
-        state_store:    Arc::new(state_store::SqliteStateStore::new(Arc::clone(&conn))),
-        module_store:   Arc::new(runtime::module_store::SqliteModuleStore::new(Arc::clone(&conn))?),
-        cell_registry:  Arc::new(state_store::SqliteCellRegistry::new(Arc::clone(&conn))),
-        graph:          Arc::new(graph::store::SqlitePetgraphStore::new(Arc::clone(&conn))?),
-        messaging:      Arc::new(messaging::mailbox::InProcessMessaging::new()),
-        audit:          Arc::new(audit::sqlite::SqliteAuditLog::new(Arc::clone(&conn))),
-        policy_engine:  Arc::new(policy::engine::DefaultPolicyEngine),
-        epoch:          Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        tick_lock:      Arc::new(tokio::sync::Mutex::new(())),
+        runtime: Arc::new(runtime::engine::WasmtimeEngine::new()?),
+        state_store: Arc::new(state_store::SqliteStateStore::new(Arc::clone(&conn))),
+        module_store: Arc::new(runtime::module_store::SqliteModuleStore::new(Arc::clone(
+            &conn,
+        ))?),
+        cell_registry: Arc::new(state_store::SqliteCellRegistry::new(Arc::clone(&conn))),
+        graph: Arc::new(graph::store::SqlitePetgraphStore::new(Arc::clone(&conn))?),
+        messaging: Arc::new(messaging::mailbox::InProcessMessaging::new()),
+        audit: Arc::new(audit::sqlite::SqliteAuditLog::new(Arc::clone(&conn))),
+        policy_engine: Arc::new(policy::engine::DefaultPolicyEngine),
+        epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
-        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
+        scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
 

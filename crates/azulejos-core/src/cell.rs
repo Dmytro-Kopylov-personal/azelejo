@@ -1,5 +1,5 @@
-use crate::ids::{CellId, ModuleId};
 use crate::graph::NodeRole;
+use crate::ids::{CellId, ModuleId};
 use crate::policy::Policy;
 use serde::{Deserialize, Serialize};
 

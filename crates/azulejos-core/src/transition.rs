@@ -78,15 +78,24 @@ pub struct TransitionResult {
 pub enum TransitionStatus {
     Ok,
     /// WASM function returned an error result.
-    Failed { reason: String },
+    Failed {
+        reason: String,
+    },
     /// WASM execution trapped (e.g. unreachable instruction).
-    Panicked { trap: String },
+    Panicked {
+        trap: String,
+    },
     /// Fuel, memory, or time limit exceeded.
-    LimitExceeded { limit: LimitKind },
+    LimitExceeded {
+        limit: LimitKind,
+    },
     /// State commit failed due to revision mismatch (optimistic concurrency).
     /// On direct-invocation path: returned to caller for retry.
     /// On message-triggered path: Cell Executor retries internally.
-    Conflict { expected: u64, actual: u64 },
+    Conflict {
+        expected: u64,
+        actual: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -18,8 +18,7 @@ fn rev_from_db(v: i64) -> Result<u64> {
 /// Convert a u64 revision for storage in SQLite (i64). Revisions above
 /// i64::MAX (9.2×10¹⁸ commits) are an internal error, not a user error.
 fn rev_to_db(v: u64) -> Result<i64> {
-    i64::try_from(v)
-        .map_err(|_| AzulejosError::Internal(format!("revision {v} exceeds i64::MAX")))
+    i64::try_from(v).map_err(|_| AzulejosError::Internal(format!("revision {v} exceeds i64::MAX")))
 }
 
 /// SQLite-backed state store.
@@ -189,9 +188,11 @@ impl crate::StateStore for SqliteStateStore {
             let tid = parse_transition_id(&tid_str)?;
             let ts = chrono::DateTime::parse_from_rfc3339(&committed_at)
                 .map(|dt| dt.with_timezone(&Utc))
-                .map_err(|e| AzulejosError::Storage(format!(
-                    "invalid timestamp '{committed_at}' in state_revisions: {e}"
-                )))?;
+                .map_err(|e| {
+                    AzulejosError::Storage(format!(
+                        "invalid timestamp '{committed_at}' in state_revisions: {e}"
+                    ))
+                })?;
             (tid, ts)
         } else {
             (TransitionId::new(), Utc::now())
@@ -265,7 +266,7 @@ impl crate::StateStore for SqliteStateStore {
         let now = Utc::now().to_rfc3339();
         let tid_str = transition_id.0.to_string();
 
-                tx.execute(
+        tx.execute(
             "INSERT INTO state_revisions \
              (cell_id, revision, transition_id, patch_json, digest_before, digest_after, committed_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -354,7 +355,8 @@ impl crate::StateStore for SqliteStateStore {
             let mut stmt = conn
                 .prepare("SELECT DISTINCT cell_id FROM state_kv UNION SELECT DISTINCT cell_id FROM state_revisions")
                 .map_err(|e| AzulejosError::Storage(e.to_string()))?;
-            let rows = stmt.query_map([], |row| row.get(0))
+            let rows = stmt
+                .query_map([], |row| row.get(0))
                 .map_err(|e| AzulejosError::Storage(e.to_string()))?
                 .collect::<std::result::Result<_, _>>()
                 .map_err(|e| AzulejosError::Storage(e.to_string()))?;
@@ -390,9 +392,9 @@ impl crate::StateStore for SqliteStateStore {
                 let tid = parse_transition_id(&tid_str)?;
                 let ts = chrono::DateTime::parse_from_rfc3339(&committed_at)
                     .map(|dt| dt.with_timezone(&Utc))
-                    .map_err(|e| AzulejosError::Storage(format!(
-                        "invalid timestamp '{committed_at}': {e}"
-                    )))?;
+                    .map_err(|e| {
+                        AzulejosError::Storage(format!("invalid timestamp '{committed_at}': {e}"))
+                    })?;
                 (tid, ts)
             } else {
                 (TransitionId::new(), Utc::now())
@@ -469,4 +471,3 @@ impl crate::StateStore for SqliteStateStore {
         Ok(())
     }
 }
-

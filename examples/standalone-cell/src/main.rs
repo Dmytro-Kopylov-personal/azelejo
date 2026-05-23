@@ -48,8 +48,8 @@ const COUNTER_RS_WASM: &str =
 /// counter if the compiled file is not present.
 fn load_counter_module() -> Result<(Vec<u8>, &'static str)> {
     if Path::new(COUNTER_RS_WASM).exists() {
-        let bytes = std::fs::read(COUNTER_RS_WASM)
-            .with_context(|| format!("reading {COUNTER_RS_WASM}"))?;
+        let bytes =
+            std::fs::read(COUNTER_RS_WASM).with_context(|| format!("reading {COUNTER_RS_WASM}"))?;
         println!("📦  Loaded Rust cdylib: {COUNTER_RS_WASM}");
         Ok((bytes, "Rust cdylib"))
     } else {
@@ -96,17 +96,15 @@ fn build_stack() -> Result<Arc<AppState>> {
         state_store: Arc::new(SqliteStateStore::new(Arc::clone(&conn))),
         module_store: Arc::new(InMemoryModuleStore::new()),
         cell_registry: Arc::new(SqliteCellRegistry::new(Arc::clone(&conn))),
-        graph: Arc::new(
-            SqlitePetgraphStore::new(Arc::clone(&conn)).context("graph store init")?,
-        ),
+        graph: Arc::new(SqlitePetgraphStore::new(Arc::clone(&conn)).context("graph store init")?),
         messaging: Arc::new(InProcessMessaging::new()),
         audit: Arc::new(SqliteAuditLog::new(Arc::clone(&conn))),
         policy_engine: Arc::new(policy::engine::DefaultPolicyEngine),
         epoch: Default::default(),
         tick_lock: Default::default(),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
-        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
+        scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     }))
 }
@@ -135,16 +133,13 @@ async fn main() -> Result<()> {
 
     // ── Step 3: upload the module ─────────────────────────────────────────────
     println!("── Step 1: Upload module ──────────────────");
-    let upload_resp = modules::upload_module(
-        State(Arc::clone(&app)),
-        Bytes::from(wasm_bytes),
-    )
-    .await
-    .map_err(|e| {
-        use axum::response::IntoResponse;
-        let resp = e.into_response();
-        anyhow::anyhow!("upload_module: {}", resp.status())
-    })?;
+    let upload_resp = modules::upload_module(State(Arc::clone(&app)), Bytes::from(wasm_bytes))
+        .await
+        .map_err(|e| {
+            use axum::response::IntoResponse;
+            let resp = e.into_response();
+            anyhow::anyhow!("upload_module: {}", resp.status())
+        })?;
 
     let module_id_str = upload_resp
         .1
@@ -163,13 +158,11 @@ async fn main() -> Result<()> {
         axum::Json(CreateCellRequest {
             module_id: module_id.clone(),
             role: NodeRole::Worker,
-            policy: Policy::default_for_role(&NodeRole::Worker).context("default policy for Worker")?,
+            policy: Policy::default_for_role(&NodeRole::Worker)
+                .context("default policy for Worker")?,
             initial_state: Some({
                 let mut m = std::collections::BTreeMap::new();
-                m.insert(
-                    "count".to_string(),
-                    azulejos_core::StateValue::Int(0),
-                );
+                m.insert("count".to_string(), azulejos_core::StateValue::Int(0));
                 m
             }),
         }),

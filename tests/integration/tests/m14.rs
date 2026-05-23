@@ -4,9 +4,9 @@
 //! invariant CRUD, and invariant check pass/fail.
 //! Each test uses an isolated `:memory:` SQLite database via `make_app()`.
 
+use audit::sqlite::SqliteAuditLog;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use audit::sqlite::SqliteAuditLog;
 use azulejos_core::Policy;
 use control_plane::{router, state::AppState};
 use graph::store::SqlitePetgraphStore;
@@ -55,9 +55,7 @@ fn make_app() -> axum::Router {
         epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history: Arc::new(tokio::sync::Mutex::new(
-            control_plane::tick_history::TickHistory::new(),
-        )),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
         scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
@@ -125,7 +123,11 @@ async fn take_snapshot(app: &axum::Router) -> serde_json::Value {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED, "take_snapshot must return 201");
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "take_snapshot must return 201"
+    );
     collect_json(resp.into_body()).await
 }
 
@@ -210,7 +212,11 @@ async fn test_diff_run_invalid_snapshot() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::NOT_FOUND, "unknown snapshot_id must return 404");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "unknown snapshot_id must return 404"
+    );
 }
 
 /// POST /diff-run with steps=0 must return 400.
@@ -273,8 +279,14 @@ async fn test_diff_run_baseline_vs_baseline() {
 
     assert_eq!(status, StatusCode::OK, "diff-run must return 200: {resp}");
 
-    assert!(resp["baseline_epochs"].is_array(), "must have baseline_epochs");
-    assert!(resp["variant_epochs"].is_array(), "must have variant_epochs");
+    assert!(
+        resp["baseline_epochs"].is_array(),
+        "must have baseline_epochs"
+    );
+    assert!(
+        resp["variant_epochs"].is_array(),
+        "must have variant_epochs"
+    );
     assert!(resp["epoch_diffs"].is_array(), "must have epoch_diffs");
 
     let diffs = resp["epoch_diffs"].as_array().unwrap();
@@ -303,7 +315,11 @@ async fn test_register_invariant() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::CREATED, "register invariant must return 201");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "register invariant must return 201"
+    );
     assert!(body["id"].is_string(), "response must contain an id field");
 
     // Verify it appears in the list.
@@ -322,7 +338,10 @@ async fn test_register_invariant() {
     let list = collect_json(list_resp.into_body()).await;
     let arr = list.as_array().unwrap();
     assert_eq!(arr.len(), 1, "list must contain the registered invariant");
-    assert_eq!(arr[0]["id"], body["id"], "listed id must match registered id");
+    assert_eq!(
+        arr[0]["id"], body["id"],
+        "listed id must match registered id"
+    );
 }
 
 /// DELETE /invariants/:id removes the invariant; second DELETE returns 404.
@@ -353,7 +372,11 @@ async fn test_delete_invariant() {
         )
         .await
         .unwrap();
-    assert_eq!(del_resp.status(), StatusCode::NO_CONTENT, "first DELETE must return 204");
+    assert_eq!(
+        del_resp.status(),
+        StatusCode::NO_CONTENT,
+        "first DELETE must return 204"
+    );
 
     // Second DELETE must return 404.
     let del_resp2 = app
@@ -367,7 +390,11 @@ async fn test_delete_invariant() {
         )
         .await
         .unwrap();
-    assert_eq!(del_resp2.status(), StatusCode::NOT_FOUND, "second DELETE must return 404");
+    assert_eq!(
+        del_resp2.status(),
+        StatusCode::NOT_FOUND,
+        "second DELETE must return 404"
+    );
 }
 
 /// POST /invariants/:id/check on a live cell must return pass=true with empty violations.
@@ -401,7 +428,10 @@ async fn test_invariant_cell_not_terminated_pass() {
     assert_eq!(check_resp.status(), StatusCode::OK, "check must return 200");
     let result = collect_json(check_resp.into_body()).await;
 
-    assert_eq!(result["pass"], true, "live cell must pass CellNotTerminated: {result}");
+    assert_eq!(
+        result["pass"], true,
+        "live cell must pass CellNotTerminated: {result}"
+    );
     assert!(
         result["violations"].as_array().unwrap().is_empty(),
         "violations must be empty for a live cell"
@@ -443,7 +473,10 @@ async fn test_invariant_cell_not_terminated_fail() {
     assert_eq!(check_resp.status(), StatusCode::OK, "check must return 200");
     let result = collect_json(check_resp.into_body()).await;
 
-    assert_eq!(result["pass"], false, "terminated cell must fail CellNotTerminated: {result}");
+    assert_eq!(
+        result["pass"], false,
+        "terminated cell must fail CellNotTerminated: {result}"
+    );
     assert!(
         !result["violations"].as_array().unwrap().is_empty(),
         "violations must be non-empty for a terminated cell"

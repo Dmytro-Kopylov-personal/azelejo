@@ -49,7 +49,10 @@ struct TickHistory {
 
 impl TickHistory {
     fn new(max: usize) -> Self {
-        Self { entries: std::sync::Mutex::new(Vec::new()), max_entries: max }
+        Self {
+            entries: std::sync::Mutex::new(Vec::new()),
+            max_entries: max,
+        }
     }
     fn push(&self, entry: TickHistoryEntry) {
         let mut v = self.entries.lock().unwrap();
@@ -101,7 +104,8 @@ fn logger_wasm() -> Vec<u8> {
 /// Sensor cell: increments sensor_tick counter and emits a sensor reading log.
 /// Used as the source node in the pipeline topology.
 fn sensor_wasm() -> Vec<u8> {
-    let output = r#"{"ops":[{"op":"increment","key":"sensor_tick","delta":1}],"logs":["sensor reading"]}"#;
+    let output =
+        r#"{"ops":[{"op":"increment","key":"sensor_tick","delta":1}],"logs":["sensor reading"]}"#;
     let len = output.len();
     let escaped = output.replace('\\', "\\\\").replace('"', "\\\"");
     let wat = format!(
@@ -180,7 +184,14 @@ async fn graph_state(State(viz): State<Arc<VizState>>) -> Json<GraphStateRespons
     // List all registered cells
     let cells = match viz.app.cell_registry.list().await {
         Ok(c) => c,
-        Err(_) => return Json(GraphStateResponse { epoch, topology: viz.topology_desc.clone(), nodes: vec![], edges: vec![] }),
+        Err(_) => {
+            return Json(GraphStateResponse {
+                epoch,
+                topology: viz.topology_desc.clone(),
+                nodes: vec![],
+                edges: vec![],
+            })
+        }
     };
 
     // Load all cell states and mailbox lengths concurrently
@@ -196,20 +207,17 @@ async fn graph_state(State(viz): State<Arc<VizState>>) -> Json<GraphStateRespons
     let mailbox_results = futures::future::join_all(mailbox_futs).await;
 
     let mut nodes = Vec::new();
-    for ((cell, state_result), mailbox_result) in cells
-        .iter()
-        .zip(state_results)
-        .zip(mailbox_results)
+    for ((cell, state_result), mailbox_result) in
+        cells.iter().zip(state_results).zip(mailbox_results)
     {
-        let state_map: std::collections::BTreeMap<String, serde_json::Value> =
-            match state_result {
-                Ok(s) => s
-                    .data
-                    .into_iter()
-                    .map(|(k, v)| (k, state_value_to_json(v)))
-                    .collect(),
-                Err(_) => Default::default(),
-            };
+        let state_map: std::collections::BTreeMap<String, serde_json::Value> = match state_result {
+            Ok(s) => s
+                .data
+                .into_iter()
+                .map(|(k, v)| (k, state_value_to_json(v)))
+                .collect(),
+            Err(_) => Default::default(),
+        };
         let mailbox_len = mailbox_result.unwrap_or(0);
         // Prefer human-readable name stored in state; fall back to role+uuid-prefix
         let name = state_map
@@ -220,7 +228,15 @@ async fn graph_state(State(viz): State<Arc<VizState>>) -> Json<GraphStateRespons
         let label = cell.id.0.to_string()[..8].to_string();
         let role = format!("{:?}", cell.role);
         let status = format!("{:?}", cell.status);
-        nodes.push(NodeInfo { id: cell.id.0.to_string(), label, name, role, state: state_map, status, mailbox_len });
+        nodes.push(NodeInfo {
+            id: cell.id.0.to_string(),
+            label,
+            name,
+            role,
+            state: state_map,
+            status,
+            mailbox_len,
+        });
     }
 
     // List all graph edges
@@ -230,12 +246,12 @@ async fn graph_state(State(viz): State<Arc<VizState>>) -> Json<GraphStateRespons
             .map(|e| {
                 let edge_kind = match &e.kind {
                     azulejos_core::graph::EdgeKind::MessageChannel { .. } => "MessageChannel",
-                    azulejos_core::graph::EdgeKind::DependsOn { .. }      => "DependsOn",
-                    azulejos_core::graph::EdgeKind::Supervisory { .. }    => "Supervisory",
+                    azulejos_core::graph::EdgeKind::DependsOn { .. } => "DependsOn",
+                    azulejos_core::graph::EdgeKind::Supervisory { .. } => "Supervisory",
                 };
                 EdgeInfo {
-                    from_id:   e.from.0.to_string(),
-                    to_id:     e.to.0.to_string(),
+                    from_id: e.from.0.to_string(),
+                    to_id: e.to.0.to_string(),
                     edge_kind: edge_kind.to_string(),
                 }
             })
@@ -243,37 +259,47 @@ async fn graph_state(State(viz): State<Arc<VizState>>) -> Json<GraphStateRespons
         Err(_) => vec![],
     };
 
-    Json(GraphStateResponse { epoch, topology: viz.topology_desc.clone(), nodes, edges })
+    Json(GraphStateResponse {
+        epoch,
+        topology: viz.topology_desc.clone(),
+        nodes,
+        edges,
+    })
 }
 
 fn state_value_to_json(v: azulejos_core::state::StateValue) -> serde_json::Value {
     use azulejos_core::state::StateValue;
     match v {
-        StateValue::Bool(b)  => serde_json::Value::Bool(b),
-        StateValue::Int(n)   => serde_json::Value::Number(n.into()),
+        StateValue::Bool(b) => serde_json::Value::Bool(b),
+        StateValue::Int(n) => serde_json::Value::Number(n.into()),
         StateValue::Float(f) => serde_json::Number::from_f64(f)
             .map(serde_json::Value::Number)
             .unwrap_or(serde_json::Value::Null),
-        StateValue::Text(s)  => serde_json::Value::String(s),
-        StateValue::List(l)  => serde_json::Value::Array(l.into_iter().map(state_value_to_json).collect()),
-        StateValue::Map(m)   => serde_json::Value::Object(
-            m.into_iter().map(|(k, v)| (k, state_value_to_json(v))).collect()
+        StateValue::Text(s) => serde_json::Value::String(s),
+        StateValue::List(l) => {
+            serde_json::Value::Array(l.into_iter().map(state_value_to_json).collect())
+        }
+        StateValue::Map(m) => serde_json::Value::Object(
+            m.into_iter()
+                .map(|(k, v)| (k, state_value_to_json(v)))
+                .collect(),
         ),
     }
 }
 
 async fn tick_step(State(viz): State<Arc<VizState>>) -> Response {
-    match control_plane::handlers::tick::advance_tick(
-        axum::extract::State(Arc::clone(&viz.app)),
-    )
-    .await
+    match control_plane::handlers::tick::advance_tick(axum::extract::State(Arc::clone(&viz.app)))
+        .await
     {
         Ok(json_resp) => {
             {
                 let tick_resp = &json_resp.0;
                 let entry = TickHistoryEntry {
                     epoch: tick_resp.epoch,
-                    cells: tick_resp.results.iter().enumerate()
+                    cells: tick_resp
+                        .results
+                        .iter()
+                        .enumerate()
                         .filter(|(_, r)| !r.skipped)
                         .map(|(i, r)| CellExecEntry {
                             order: i + 1,
@@ -296,7 +322,7 @@ async fn timeline(State(viz): State<Arc<VizState>>) -> Json<Vec<TickHistoryEntry
 }
 
 async fn last_tick_order(State(viz): State<Arc<VizState>>) -> Json<Option<TickHistoryEntry>> {
-    Json(viz.tick_history.get_all().into_iter().last())
+    Json(viz.tick_history.get_all().into_iter().next_back())
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -306,7 +332,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"))
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
         .init();
 
@@ -323,19 +349,19 @@ async fn main() -> anyhow::Result<()> {
     let conn = Arc::new(std::sync::Mutex::new(conn));
 
     let app_state = Arc::new(control_plane::state::AppState {
-        runtime:       Arc::new(runtime::engine::WasmtimeEngine::new()?),
-        state_store:   Arc::new(state_store::SqliteStateStore::new(Arc::clone(&conn))),
-        module_store:  Arc::new(runtime::module_store::InMemoryModuleStore::new()),
+        runtime: Arc::new(runtime::engine::WasmtimeEngine::new()?),
+        state_store: Arc::new(state_store::SqliteStateStore::new(Arc::clone(&conn))),
+        module_store: Arc::new(runtime::module_store::InMemoryModuleStore::new()),
         cell_registry: Arc::new(state_store::SqliteCellRegistry::new(Arc::clone(&conn))),
-        graph:         Arc::new(graph::store::SqlitePetgraphStore::new(Arc::clone(&conn))?),
-        messaging:     Arc::new(messaging::mailbox::InProcessMessaging::new()),
-        audit:         Arc::new(audit::sqlite::SqliteAuditLog::new(Arc::clone(&conn))),
+        graph: Arc::new(graph::store::SqlitePetgraphStore::new(Arc::clone(&conn))?),
+        messaging: Arc::new(messaging::mailbox::InProcessMessaging::new()),
+        audit: Arc::new(audit::sqlite::SqliteAuditLog::new(Arc::clone(&conn))),
         policy_engine: Arc::new(policy::engine::DefaultPolicyEngine),
-        epoch:         Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        tick_lock:     Arc::new(tokio::sync::Mutex::new(())),
+        epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store: Arc::new(control_plane::snapshot_store::InMemorySnapshotStore::new()),
-        tick_history:    Arc::new(tokio::sync::Mutex::new(control_plane::tick_history::TickHistory::new())),
-        scenario_store:  Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
+        tick_history: control_plane::tick_history::new_memory_tick_history(),
+        scenario_store: Arc::new(control_plane::scenario_store::InMemoryScenarioStore::new()),
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
 
@@ -363,12 +389,22 @@ async fn main() -> anyhow::Result<()> {
         },
     ];
     let type_names: Vec<&str> = cell_types.iter().map(|t| t.name).collect();
-    println!("  Building topology: {topo_spec}  cell types: [{}] …", type_names.join(", "));
+    println!(
+        "  Building topology: {topo_spec}  cell types: [{}] …",
+        type_names.join(", ")
+    );
     let info = topology::build_from_env(Arc::clone(&app_state), cell_types).await?;
-    println!("  ✅  {} ({} nodes, {} edges)", info.description, info.node_count, info.edge_count);
+    println!(
+        "  ✅  {} ({} nodes, {} edges)",
+        info.description, info.node_count, info.edge_count
+    );
 
     let tick_history = Arc::new(TickHistory::new(100));
-    let viz = Arc::new(VizState { app: Arc::clone(&app_state), tick_history, topology_desc: info.description.clone() });
+    let viz = Arc::new(VizState {
+        app: Arc::clone(&app_state),
+        tick_history,
+        topology_desc: info.description.clone(),
+    });
 
     // Mount the full control-plane API under /api so cells, modules, graph
     // edges etc. can be managed live without restarting.
@@ -404,7 +440,9 @@ async fn main() -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
         let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
         #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd").args(["/c", "start", &url]).spawn();
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "start", &url])
+            .spawn();
     });
 
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;

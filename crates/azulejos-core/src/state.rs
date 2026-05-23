@@ -103,11 +103,22 @@ impl StatePatch {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PatchOp {
-    Set { key: String, value: StateValue },
-    Delete { key: String },
-    Increment { key: String, delta: i64 },
+    Set {
+        key: String,
+        value: StateValue,
+    },
+    Delete {
+        key: String,
+    },
+    Increment {
+        key: String,
+        delta: i64,
+    },
     /// Appends a value to a List field. Creates the list if absent.
-    Append { key: String, value: StateValue },
+    Append {
+        key: String,
+        value: StateValue,
+    },
 }
 
 /// A historical snapshot entry linking a revision to its patch and digests.

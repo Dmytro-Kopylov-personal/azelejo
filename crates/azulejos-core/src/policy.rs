@@ -14,18 +14,11 @@ pub enum PolicyRule {
     },
     /// Drop state write ops for `key` when current value of `key` exceeds `max_value`.
     /// Applies only to Int state values; ignored for other types.
-    StateWriteGuard {
-        key: String,
-        max_value: i64,
-    },
+    StateWriteGuard { key: String, max_value: i64 },
     /// Explicitly allow send AND receive on this channel (additive, complements allowed_channels).
-    ChannelAllow {
-        channel: ChannelId,
-    },
+    ChannelAllow { channel: ChannelId },
     /// Explicitly deny send AND receive on this channel (overrides allowed_channels).
-    ChannelDeny {
-        channel: ChannelId,
-    },
+    ChannelDeny { channel: ChannelId },
 }
 
 /// The verifiable constraint fields of a `Policy`.
