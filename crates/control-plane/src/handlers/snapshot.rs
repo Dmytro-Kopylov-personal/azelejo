@@ -5,7 +5,6 @@ use axum::{
 };
 use azulejos_core::snapshot::{Snapshot, SnapshotId};
 use chrono::Utc;
-use serde::Serialize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -14,13 +13,6 @@ use crate::state::AppState;
 
 /// Response body for `POST /snapshots` and `GET /snapshots/:id`.
 pub type SnapshotMetaResponse = azulejos_core::snapshot::SnapshotMeta;
-
-/// Response body for `POST /snapshots/:id/fork`.
-#[derive(Debug, Serialize)]
-pub struct ForkSnapshotResponse {
-    pub source_snapshot_id: SnapshotId,
-    pub fork: SnapshotMetaResponse,
-}
 
 /// `POST /snapshots`
 ///
@@ -156,7 +148,7 @@ pub async fn restore_snapshot(
 pub async fn fork_snapshot(
     State(state): State<Arc<AppState>>,
     Path(id_str): Path<String>,
-) -> Result<(StatusCode, Json<ForkSnapshotResponse>), ApiError> {
+) -> Result<(StatusCode, Json<SnapshotMetaResponse>), ApiError> {
     let source_id = parse_snapshot_id(&id_str)?;
     let mut forked = state
         .snapshot_store
@@ -183,10 +175,7 @@ pub async fn fork_snapshot(
 
     Ok((
         StatusCode::CREATED,
-        Json(ForkSnapshotResponse {
-            source_snapshot_id: source_id,
-            fork: meta,
-        }),
+        Json(meta),
     ))
 }
 

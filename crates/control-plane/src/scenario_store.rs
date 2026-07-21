@@ -255,6 +255,23 @@ impl ScenarioStore for SqliteScenarioStore {
         let _ = self.persist_map(&map);
     }
 
+    fn decrement_cell_suspend(&self, id: ScenarioId) {
+        let Ok(mut map) = self.load_all() else {
+            return;
+        };
+        let mut remove = false;
+        if let Some(reg) = map.get_mut(&id) {
+            if let FailureScenario::CellSuspend { remaining_ticks, .. } = &mut reg.scenario {
+                *remaining_ticks = remaining_ticks.saturating_sub(1);
+                remove = *remaining_ticks == 0;
+            }
+        }
+        if remove {
+            map.remove(&id);
+        }
+        let _ = self.persist_map(&map);
+    }
+
     fn remove_mailbox_floods(&self, cell_id: &azulejos_core::ids::CellId) {
         let Ok(mut map) = self.load_all() else {
             return;
