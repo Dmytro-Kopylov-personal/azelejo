@@ -507,6 +507,71 @@ async fn test_cell_fault_scenario_marks_failed() {
     );
 }
 
+/// CellSuspend with remaining_ticks=1 skips the first tick, then recovers and runs.
+#[tokio::test]
+async fn test_cell_suspend_scenario_recovers() {
+    let app = make_app();
+    let module_id = upload_module(&app).await;
+    let cell_id = create_cell(&app, &module_id).await;
+
+    let (reg_status, registered) = post_scenario(
+        &app,
+        serde_json::json!({
+            "kind": "CellSuspend",
+            "cell_id": cell_id,
+            "remaining_ticks": 1
+        }),
+    )
+    .await;
+    assert_eq!(reg_status, StatusCode::CREATED, "CellSuspend must register");
+    let scenario_id = registered["id"].as_str().expect("must have id").to_string();
+
+    let (tick1_status, tick1_body) = post_tick(&app).await;
+    assert_eq!(tick1_status, StatusCode::OK, "first tick must succeed: {tick1_body}");
+    let results1 = tick1_body["results"].as_array().unwrap();
+    let cell_result1 = results1
+        .iter()
+        .find(|r| r["cell_id"].as_str() == Some(&cell_id))
+        .expect("cell must appear in first tick results");
+    assert!(
+        cell_result1["skipped"].as_bool().unwrap(),
+        "CellSuspend must skip the first tick"
+    );
+
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/scenarios/{scenario_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        get_resp.status(),
+        StatusCode::NOT_FOUND,
+        "CellSuspend must remove itself after expiration"
+    );
+
+    let (tick2_status, tick2_body) = post_tick(&app).await;
+    assert_eq!(tick2_status, StatusCode::OK, "second tick must succeed: {tick2_body}");
+    let results2 = tick2_body["results"].as_array().unwrap();
+    let cell_result2 = results2
+        .iter()
+        .find(|r| r["cell_id"].as_str() == Some(&cell_id))
+        .expect("cell must appear in second tick results");
+    assert!(
+        !cell_result2["skipped"].as_bool().unwrap(),
+        "CellSuspend must recover before the second tick"
+    );
+    assert!(
+        cell_result2["status"].as_str().unwrap().contains("Ok"),
+        "recovered cell must execute successfully"
+    );
+}
+
 /// FuelReduction with factor=0.0 → 1 fuel unit → cell fails due to fuel exhaustion.
 #[tokio::test]
 async fn test_fuel_reduction_scenario() {

@@ -98,20 +98,15 @@ Matching digests confirm the module respects the contract. A mismatch means the 
 
 ---
 
-## Runtime enforcement (upload time)
+## Runtime enforcement
 
-On `POST /modules`, the control plane validates the WASM bytes with **wasmtime** and rejects any module that **imports a host module whose name contains `"wasi"`** (case-insensitive). That blocks the usual `wasi_snapshot_preview1` surface (clock, random, `proc_exit`, etc.).
+On `POST /modules`, the control plane validates WASM bytes and rejects modules
+that import WASI host modules (`wasi_*`), which blocks clock/random/I/O
+surfaces that break replay guarantees.
 
-This check does **not**:
+At execution time, the runtime also rejects modules with any host imports.
 
-- Prove full determinism (e.g. ambiguous float usage or self-contained traps are not analyzed).
-- Inspect custom host modules named without the substring `wasi`.
-
-Modules that fail to parse or compile still return **400 Bad Request** with an error message.
-
----
-
-## Known limitations (beyond WASI)
+## Known limitations
 
 - **No WIT/component model yet.** The host ABI is conventional (`memory`, `alloc`, `run`); there is no generated interface that proves a module only imports those capabilities.
 - **Replay IDs differ by design.** Audit log entries created during replay carry new `TransitionId` and `TraceId` values. This is intentional — replayed history is distinct from original history in the audit trail.

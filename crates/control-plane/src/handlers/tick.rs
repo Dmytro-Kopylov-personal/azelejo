@@ -136,6 +136,37 @@ pub(crate) async fn run_tick_inner(
     }
 
     for cell_id in cell_ids {
+        // Apply CellSuspend scenarios before claiming execution:
+        // the cell is forced into Suspended for the duration and resumes once
+        // the scenario TTL reaches zero.
+        if let Some(suspend_scenario) = active_scenarios.iter().find(|s| {
+            matches!(
+                &s.scenario,
+                azulejos_core::simulation::FailureScenario::CellSuspend { cell_id: cid, .. }
+                    if cid == &cell_id
+            )
+        }) {
+            let expires_now = matches!(
+                &suspend_scenario.scenario,
+                azulejos_core::simulation::FailureScenario::CellSuspend { remaining_ticks: 1, .. }
+            );
+            let _ = state
+                .cell_registry
+                .update_status(&cell_id, CellStatus::Suspended)
+                .await;
+            state.scenario_store.decrement_cell_suspend(suspend_scenario.id);
+            if expires_now {
+                let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+            }
+            results.push(CellTickResult {
+                cell_id: cell_id.0.to_string(),
+                transition_id: None,
+                status: "Skipped".into(),
+                skipped: true,
+            });
+            continue;
+        }
+
         // Attempt to claim the cell as Running. If it is not Idle, skip it.
         if state
             .cell_registry

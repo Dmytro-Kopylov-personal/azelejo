@@ -27,11 +27,19 @@ cargo run -p viz-3d
 Or start a bare control-plane (no UI) if you have one wired up:
 
 ```bash
+export AZULEJOS_AUTH_TOKEN=dev-local-token
 cargo run -p control-plane
 # Listens on http://localhost:3000 by default
 ```
 
 All `curl` examples below use `http://localhost:7777`. Adjust the port as needed.
+If you run `control-plane` directly (not `viz-3d`), add:
+
+```bash
+AUTH_HEADER="Authorization: Bearer $AZULEJOS_AUTH_TOKEN"
+```
+
+and include `-H "$AUTH_HEADER"` on state-changing requests.
 
 ---
 

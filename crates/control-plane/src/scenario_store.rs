@@ -12,6 +12,9 @@ pub trait ScenarioStore: Send + Sync {
     /// Update a CellFault's remaining_ticks in-place (decrement).
     /// Removes the scenario if remaining_ticks reaches 0.
     fn decrement_cell_fault(&self, id: ScenarioId);
+    /// Update a CellSuspend's remaining_ticks in-place (decrement).
+    /// Removes the scenario if remaining_ticks reaches 0.
+    fn decrement_cell_suspend(&self, id: ScenarioId);
     /// Remove all MailboxFlood scenarios for a given cell after they are applied (one-shot).
     fn remove_mailbox_floods(&self, cell_id: &azulejos_core::ids::CellId);
 }
@@ -69,6 +72,23 @@ impl ScenarioStore for InMemoryScenarioStore {
                 remaining_ticks, ..
             } = &mut reg.scenario
             {
+                *remaining_ticks = remaining_ticks.saturating_sub(1);
+                *remaining_ticks == 0
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if remove {
+            map.remove(&id);
+        }
+    }
+
+    fn decrement_cell_suspend(&self, id: ScenarioId) {
+        let mut map = self.inner.lock().unwrap();
+        let remove = if let Some(reg) = map.get_mut(&id) {
+            if let FailureScenario::CellSuspend { remaining_ticks, .. } = &mut reg.scenario {
                 *remaining_ticks = remaining_ticks.saturating_sub(1);
                 *remaining_ticks == 0
             } else {

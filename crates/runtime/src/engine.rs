@@ -100,6 +100,27 @@ impl WasmtimeEngine {
             module_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
+
+    /// Enforce the deterministic module contract at runtime.
+    ///
+    /// Azulejos modules must not import host functions. This prevents non-
+    /// replayable dependencies on wall-clock time, randomness, filesystem,
+    /// networking, and any external side effects.
+    fn ensure_deterministic_module(module: &wasmtime::Module) -> Result<()> {
+        let imports: Vec<String> = module
+            .imports()
+            .map(|i| format!("{}::{}", i.module(), i.name()))
+            .collect();
+
+        if imports.is_empty() {
+            return Ok(());
+        }
+
+        Err(AzulejosError::Wasm(format!(
+            "determinism violation: module imports are not allowed; found {}",
+            imports.join(", ")
+        )))
+    }
 }
 
 #[async_trait::async_trait]
@@ -178,6 +199,8 @@ impl crate::WasmRuntime for WasmtimeEngine {
                 .or_insert_with(|| Arc::clone(&m));
             m
         };
+
+        Self::ensure_deterministic_module(&module)?;
 
         // Execute synchronously in a blocking thread, wrapped in a time-limit future
         let engine_clone = self.engine.clone();

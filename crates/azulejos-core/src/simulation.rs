@@ -47,6 +47,11 @@ pub enum FailureScenario {
         cell_id: CellId,
         remaining_ticks: u32,
     },
+    /// Suspend a cell for `remaining_ticks` ticks, then allow it to recover.
+    CellSuspend {
+        cell_id: CellId,
+        remaining_ticks: u32,
+    },
     /// Inject `count` synthetic messages into cell's mailbox at tick start.
     MailboxFlood {
         cell_id: CellId,

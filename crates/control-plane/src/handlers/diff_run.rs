@@ -216,6 +216,7 @@ async fn run_branch(
     // Epoch counter starts at snapshot epoch; each tick increments it.
     let branch_epoch = Arc::new(AtomicU64::new(snapshot.epoch));
 
+    let mut scenarios = scenarios;
     let mut records = Vec::new();
     for _ in 0..steps {
         let record = run_one_branch_tick(
@@ -225,7 +226,7 @@ async fn run_branch(
             Arc::clone(&branch_messaging),
             &cell_order,
             Arc::clone(&branch_epoch),
-            &scenarios,
+            &mut scenarios,
         )
         .await?;
         records.push(record);
@@ -241,14 +242,39 @@ async fn run_one_branch_tick(
     messaging: Arc<dyn messaging::MessagingLayer>,
     cell_order: &[CellId],
     epoch_counter: Arc<AtomicU64>,
-    scenarios: &[FailureScenario],
+    scenarios: &mut Vec<FailureScenario>,
 ) -> Result<TickEpochRecord, ApiError> {
     let epoch = epoch_counter.fetch_add(1, Ordering::SeqCst) + 1;
+    let active_scenarios = scenarios.clone();
 
     let mut cell_results = Vec::new();
     let mut dropped_messages: Vec<DroppedMessage> = Vec::new();
 
     for cell_id in cell_order {
+        // CellSuspend scenarios pause execution for the configured TTL and
+        // then restore the cell to Idle once the TTL expires.
+        if let Some(suspend_scenario) = active_scenarios.iter().find(|s| {
+            matches!(
+                s,
+                FailureScenario::CellSuspend { cell_id: cid, .. } if *cid == *cell_id
+            )
+        }) {
+            let expires_now = matches!(
+                suspend_scenario,
+                FailureScenario::CellSuspend { remaining_ticks: 1, .. }
+            );
+            let _ = cell_registry.update_status(cell_id, CellStatus::Suspended).await;
+            if expires_now {
+                let _ = cell_registry.update_status(cell_id, CellStatus::Idle).await;
+            }
+            cell_results.push(CellEpochResult {
+                cell_id: cell_id.0.to_string(),
+                skipped: true,
+                failed: false,
+            });
+            continue;
+        }
+
         // Attempt to claim the cell as Running; skip if not Idle.
         if cell_registry.try_claim_running(cell_id).await.is_err() {
             cell_results.push(CellEpochResult {
@@ -400,11 +426,17 @@ async fn run_one_branch_tick(
         });
     }
 
-    Ok(TickEpochRecord {
-        epoch,
-        cell_results,
-        dropped_messages,
-    })
+    scenarios.retain_mut(|scenario| match scenario {
+        FailureScenario::CellFault { remaining_ticks, .. }
+        | FailureScenario::CellSuspend { remaining_ticks, .. } => {
+            *remaining_ticks = remaining_ticks.saturating_sub(1);
+            *remaining_ticks > 0
+        }
+        FailureScenario::MailboxFlood { .. } => false,
+        FailureScenario::MessageDrop { .. } | FailureScenario::FuelReduction { .. } => true,
+    });
+
+    Ok(TickEpochRecord { epoch, cell_results, dropped_messages })
 }
 
 // ── Diff computation ──────────────────────────────────────────────────────────

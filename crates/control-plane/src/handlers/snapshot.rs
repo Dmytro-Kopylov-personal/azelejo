@@ -5,18 +5,22 @@ use axum::{
 };
 use azulejos_core::snapshot::{Snapshot, SnapshotId};
 use chrono::Utc;
-use std::sync::atomic::Ordering;
+use serde::Serialize;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::handlers::ApiError;
 use crate::state::AppState;
 
-// ── Response types ─────────────────────────────────────────────────────────────
-
 /// Response body for `POST /snapshots` and `GET /snapshots/:id`.
 pub type SnapshotMetaResponse = azulejos_core::snapshot::SnapshotMeta;
 
-// ── Handlers ───────────────────────────────────────────────────────────────────
+/// Response body for `POST /snapshots/:id/fork`.
+#[derive(Debug, Serialize)]
+pub struct ForkSnapshotResponse {
+    pub source_snapshot_id: SnapshotId,
+    pub fork: SnapshotMetaResponse,
+}
 
 /// `POST /snapshots`
 ///
@@ -28,22 +32,13 @@ pub type SnapshotMetaResponse = azulejos_core::snapshot::SnapshotMeta;
 pub async fn take_snapshot(
     State(state): State<Arc<AppState>>,
 ) -> Result<(StatusCode, Json<SnapshotMetaResponse>), ApiError> {
-    // Hold the tick lock for the duration to get a consistent capture.
     let _tick_guard = state.tick_lock.lock().await;
 
     let epoch = state.epoch.load(Ordering::SeqCst);
-
-    // Collect cells.
     let cells = state.cell_registry.list().await.map_err(ApiError::from)?;
-
-    // Collect cell states.
     let cell_states = state.state_store.dump_all().await.map_err(ApiError::from)?;
-
-    // Collect graph.
     let graph_nodes = state.graph.list_nodes().await.map_err(ApiError::from)?;
     let edges = state.graph.list_edges().await.map_err(ApiError::from)?;
-
-    // Collect mailboxes.
     let mailboxes = state
         .messaging
         .dump_all_mailboxes()
@@ -106,22 +101,12 @@ pub async fn get_snapshot(
 
 /// `POST /snapshots/:id/restore`
 ///
-/// Restores the full runtime to the exact state captured in the snapshot:
-/// - resets epoch counter to `snapshot.epoch`
-/// - replaces all cells in the registry
-/// - replaces all cell states
-/// - replaces graph nodes and edges
-/// - replaces all mailboxes
-///
-/// The tick lock is acquired to prevent any tick from executing mid-restore.
-/// Returns the snapshot metadata of the restored snapshot.
+/// Restores the full runtime to the exact state captured in the snapshot.
 pub async fn restore_snapshot(
     State(state): State<Arc<AppState>>,
     Path(id_str): Path<String>,
 ) -> Result<Json<SnapshotMetaResponse>, ApiError> {
     let id = parse_snapshot_id(&id_str)?;
-
-    // Acquire tick lock first — no tick may execute during restore.
     let _tick_guard = state.tick_lock.lock().await;
 
     let snapshot = state
@@ -130,32 +115,27 @@ pub async fn restore_snapshot(
         .await
         .map_err(ApiError::from)?;
 
-    // Restore each subsystem.
     state
         .cell_registry
         .restore_all(snapshot.cells.clone())
         .await
         .map_err(ApiError::from)?;
-
     state
         .state_store
         .restore_all(snapshot.cell_states.clone())
         .await
         .map_err(ApiError::from)?;
-
     state
         .graph
         .restore_all(snapshot.graph_nodes.clone(), snapshot.edges.clone())
         .await
         .map_err(ApiError::from)?;
-
     state
         .messaging
         .restore_mailboxes(snapshot.mailboxes.clone())
         .await
         .map_err(ApiError::from)?;
 
-    // Reset epoch last, after all data is in place.
     state.epoch.store(snapshot.epoch, Ordering::SeqCst);
 
     let meta = snapshot.meta();
@@ -171,23 +151,22 @@ pub async fn restore_snapshot(
 
 /// `POST /snapshots/:id/fork`
 ///
-/// Creates a **new** snapshot record that duplicates the frozen payload of an
-/// existing snapshot under a fresh ID and timestamp. Useful for branching
-/// checkpoints without mutating runtime state (contrast `restore`).
-///
-/// Does not acquire the tick lock — this is archive-only bookkeeping.
+/// Creates a new snapshot by cloning an existing snapshot payload, assigning a
+/// fresh snapshot ID and `taken_at` timestamp.
 pub async fn fork_snapshot(
     State(state): State<Arc<AppState>>,
     Path(id_str): Path<String>,
-) -> Result<(StatusCode, Json<SnapshotMetaResponse>), ApiError> {
-    let id = parse_snapshot_id(&id_str)?;
+) -> Result<(StatusCode, Json<ForkSnapshotResponse>), ApiError> {
+    let source_id = parse_snapshot_id(&id_str)?;
     let mut forked = state
         .snapshot_store
-        .get(&id)
+        .get(&source_id)
         .await
         .map_err(ApiError::from)?;
+
     forked.id = SnapshotId::new();
     forked.taken_at = Utc::now();
+
     let meta = forked.meta();
     state
         .snapshot_store
@@ -195,12 +174,21 @@ pub async fn fork_snapshot(
         .await
         .map_err(ApiError::from)?;
 
-    tracing::info!(snapshot_id = %meta.id, parent = %id_str, epoch = meta.epoch, "snapshot fork created");
+    tracing::info!(
+        source_snapshot_id = %source_id,
+        fork_snapshot_id = %meta.id,
+        epoch = meta.epoch,
+        "snapshot forked"
+    );
 
-    Ok((StatusCode::CREATED, Json(meta)))
+    Ok((
+        StatusCode::CREATED,
+        Json(ForkSnapshotResponse {
+            source_snapshot_id: source_id,
+            fork: meta,
+        }),
+    ))
 }
-
-// ── helpers ───────────────────────────────────────────────────────────────────
 
 fn parse_snapshot_id(s: &str) -> Result<SnapshotId, ApiError> {
     uuid::Uuid::parse_str(s)

@@ -37,8 +37,16 @@ async fn main() -> anyhow::Result<()> {
         invariant_store: Arc::new(control_plane::invariant_store::InMemoryInvariantStore::new()),
     });
 
-    let app = control_plane::router::build(state);
-    let addr = std::env::var("AZULEJOS_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".to_string());
+    let auth_token = std::env::var("AZULEJOS_AUTH_TOKEN")
+        .map_err(|_| anyhow::anyhow!("AZULEJOS_AUTH_TOKEN must be set"))?;
+
+    let app = control_plane::router::build_with_auth(
+        state,
+        control_plane::router::MutationAuthConfig {
+            bearer_token: Some(auth_token),
+        },
+    );
+    let addr = std::env::var("AZULEJOS_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".to_string());
     info!("listening on {}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;

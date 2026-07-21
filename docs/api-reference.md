@@ -6,6 +6,22 @@ Complete reference for the Azulejos control-plane HTTP API.
 
 ---
 
+## Authentication
+
+State-changing endpoints require a bearer token when the router is configured
+with mutation auth (the `azulejos` control-plane binary enforces this).
+
+Provide the token as:
+
+```http
+Authorization: Bearer <AZULEJOS_AUTH_TOKEN>
+```
+
+Unauthenticated or invalid token requests to protected mutation routes return
+`401 Unauthorized` with `WWW-Authenticate: Bearer`.
+
+---
+
 ## Modules
 
 ### POST /modules
@@ -570,37 +586,64 @@ Returns the persisted revision history (`StateRevision` entries: patch, digests,
 
 ---
 
-## Snapshots (Phase I)
+## Snapshots and replay
 
 ### POST /snapshots
 
-Take a consistent point-in-time snapshot (holds tick lock). Returns metadata only.
-
-**Response** `201 Created` — `SnapshotMeta` (`id`, `epoch`, `taken_at`, `cell_count`).
+Capture a point-in-time snapshot of the full runtime state (epoch, cells, state,
+graph, and mailboxes).
 
 ### GET /snapshots
 
-List snapshot metadata, newest first.
+List stored snapshots (newest first).
 
 ### GET /snapshots/:id
 
-Full `Snapshot` JSON (cells, states, graph, mailboxes).
+Get a full snapshot payload by ID.
 
 ### POST /snapshots/:id/restore
 
-Restore runtime from a snapshot (holds tick lock). Returns `SnapshotMeta` of the restored image.
+Restore runtime state from a snapshot.
 
 ### POST /snapshots/:id/fork
 
-Duplicate an existing snapshot under a **new** id and `taken_at`. Does not change live runtime; useful for branching checkpoints in the snapshot archive.
+Clone a snapshot into a new snapshot ID (same epoch and payload, fresh ID/timestamp).
 
-**Response** `201 Created` — new `SnapshotMeta`.
+### POST /replay
+
+Destructively restore a snapshot, then execute N tick steps from that point.
 
 **Errors**
 
 | Status | Condition |
 |--------|-----------|
-| `404` | Unknown snapshot id / invalid UUID |
+| `400` | `steps` is 0 or above max (100) |
+| `404` | Snapshot not found |
+| `423` | Another tick/replay is already in progress |
+
+---
+
+## Failure scenarios
+
+### POST /scenarios
+
+Register a controlled failure scenario for tick execution.
+
+Supported variants:
+
+| Variant | Description |
+|---------|-------------|
+| `CellFault` | Skip execution for the target cell for `remaining_ticks` ticks |
+| `CellSuspend` | Suspend the target cell for `remaining_ticks` ticks, then let it recover |
+| `MailboxFlood` | Inject `count` synthetic messages into the target mailbox at tick start |
+| `MessageDrop` | Drop emitted messages matching the cell/channel selector |
+| `FuelReduction` | Reduce a cell's fuel limit by `factor` during tick execution |
+
+**Errors**
+
+| Status | Condition |
+|--------|-----------|
+| `404` | Unknown scenario id / invalid UUID |
 
 ---
 

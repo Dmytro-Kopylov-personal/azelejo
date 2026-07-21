@@ -679,7 +679,6 @@ async fn main() -> Result<()> {
             role: azulejos_core::graph::NodeRole::Gateway,
         },
     ];
-
     let info = topology::build_from_env(Arc::clone(&app_state), cell_types).await?;
 
     // Set up terminal
