@@ -661,6 +661,7 @@ pub(crate) async fn run_tick_inner(
                 cell_id: r.cell_id.clone(),
                 skipped: r.skipped,
                 failed: r.status == "Failed",
+                transition_id: r.transition_id.clone(),
             })
             .collect();
         let record = azulejos_core::simulation::TickEpochRecord {

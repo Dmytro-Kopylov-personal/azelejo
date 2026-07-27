@@ -12,6 +12,7 @@ pub mod graph;
 pub mod invariants;
 pub mod messages;
 pub mod modules;
+pub mod recorder;
 pub mod replay;
 pub mod scenarios;
 pub mod simulate;

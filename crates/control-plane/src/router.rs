@@ -10,8 +10,8 @@ use serde_json::json;
 use std::sync::Arc;
 
 use crate::handlers::{
-    audit, cells, diff_run, graph, invariants, messages, modules, replay, scenarios, simulate,
-    snapshot, supervisor, tick,
+    audit, cells, diff_run, graph, invariants, messages, modules, recorder, replay, scenarios,
+    simulate, snapshot, supervisor, tick,
 };
 use crate::state::AppState;
 
@@ -58,7 +58,9 @@ pub fn build_with_auth(state: Arc<AppState>, auth: MutationAuthConfig) -> Router
         .route("/scenarios/:id", get(scenarios::get_scenario))
         // Invariants
         .route("/invariants", get(invariants::list_invariants))
-        .route("/invariants/:id", get(invariants::get_invariant));
+        .route("/invariants/:id", get(invariants::get_invariant))
+        // Visual Flight Recorder Debugger (read-only)
+        .route("/recorder", get(recorder::serve_recorder));
 
     let mutation_routes = Router::new()
         // Modules
@@ -93,7 +95,7 @@ pub fn build_with_auth(state: Arc<AppState>, auth: MutationAuthConfig) -> Router
         .route("/invariants", post(invariants::create_invariant))
         .route("/invariants/:id", delete(invariants::delete_invariant))
         .route("/invariants/:id/check", post(invariants::check_invariant))
-        // Diff-run
+        // Diff-run (Phase III q4)
         .route("/diff-run", post(diff_run::diff_run));
 
     let protected_mutation_routes = match auth.bearer_token {

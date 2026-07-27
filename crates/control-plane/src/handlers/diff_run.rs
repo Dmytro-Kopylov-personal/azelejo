@@ -281,6 +281,7 @@ async fn run_one_branch_tick(
                 cell_id: cell_id.0.to_string(),
                 skipped: true,
                 failed: false,
+                transition_id: None,
             });
             continue;
         }
@@ -308,6 +309,7 @@ async fn run_one_branch_tick(
                 cell_id: cell_id.0.to_string(),
                 skipped: false,
                 failed: true,
+                transition_id: None,
             });
             continue;
         }
@@ -423,6 +425,7 @@ async fn run_one_branch_tick(
             cell_id: cell_id.0.to_string(),
             skipped: false,
             failed,
+            transition_id: None,
         });
     }
 

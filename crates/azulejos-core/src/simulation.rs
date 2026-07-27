@@ -29,6 +29,10 @@ pub struct CellEpochResult {
     pub cell_id: String,
     pub skipped: bool,
     pub failed: bool,
+    /// The transition ID assigned to this cell's execution during the tick.
+    /// `None` for skipped cells or records produced by diff/simulate runs.
+    #[serde(default)]
+    pub transition_id: Option<String>,
 }
 
 // ── Failure scenarios ─────────────────────────────────────────────────────────
