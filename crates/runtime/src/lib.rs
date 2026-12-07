@@ -49,8 +49,8 @@ use azulejos_core::transition::{TransitionInput, TransitionResult};
 ///
 /// - **Fuel**: the host sets a wasmtime fuel budget from `Policy.fuel_limit`. Exhaustion
 ///   causes a trap which the host converts to `TransitionStatus::LimitExceeded { Fuel }`.
-/// - **Time**: the host wraps execution in `tokio::time::timeout(policy.time_limit_ms)`.
-///   Timeout → `TransitionStatus::LimitExceeded { Time }`.
+/// - **Time**: the host enforces `policy.time_limit_ms` via wasmtime epoch interruption
+///   (with an outer timeout guard), mapping interrupts to `TransitionStatus::LimitExceeded { Time }`.
 ///
 /// ## Compiled module caching
 ///

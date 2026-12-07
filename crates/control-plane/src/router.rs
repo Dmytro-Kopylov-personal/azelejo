@@ -38,7 +38,10 @@ pub fn build_with_auth(state: Arc<AppState>, auth: MutationAuthConfig) -> Router
         .route("/cells/:id", get(cells::get_cell))
         .route("/cells/:id/policy", get(cells::get_cell_policy))
         .route("/cells/:id/state", get(cells::get_cell_state))
-        .route("/cells/:id/state/history", get(cells::get_cell_state_history))
+        .route(
+            "/cells/:id/state/history",
+            get(cells::get_cell_state_history),
+        )
         // Graph
         .route("/graph/edges", get(graph::list_edges))
         .route("/graph/cells/:id/neighbors", get(graph::get_neighbors))
@@ -46,7 +49,10 @@ pub fn build_with_auth(state: Arc<AppState>, auth: MutationAuthConfig) -> Router
         .route("/cells/:id/mailbox", get(messages::get_mailbox))
         // Audit / trust metadata
         .route("/transitions/:id", get(audit::get_transition))
-        .route("/transitions/:id/receipt", get(audit::get_transition_receipt))
+        .route(
+            "/transitions/:id/receipt",
+            get(audit::get_transition_receipt),
+        )
         .route("/traces/:trace_id", get(audit::get_trace))
         // Tick timeline
         .route("/tick-history", get(tick::get_tick_history))
@@ -67,7 +73,10 @@ pub fn build_with_auth(state: Arc<AppState>, auth: MutationAuthConfig) -> Router
         .route("/modules", post(modules::upload_module))
         // Cells
         .route("/cells", post(cells::create_cell))
-        .route("/cells/:id/policy", axum::routing::put(cells::update_cell_policy))
+        .route(
+            "/cells/:id/policy",
+            axum::routing::put(cells::update_cell_policy),
+        )
         .route("/cells/:id/invoke", post(cells::invoke_cell))
         // Supervisor actions
         .route("/cells/:id/action", post(supervisor::supervisor_action))
@@ -105,7 +114,9 @@ pub fn build_with_auth(state: Arc<AppState>, auth: MutationAuthConfig) -> Router
         None => mutation_routes,
     };
 
-    read_routes.merge(protected_mutation_routes).with_state(state)
+    read_routes
+        .merge(protected_mutation_routes)
+        .with_state(state)
 }
 
 async fn require_mutation_bearer(
@@ -118,7 +129,7 @@ async fn require_mutation_bearer(
 
     let is_valid = auth_header
         .and_then(|value| value.to_str().ok())
-        .map(|value| value == expected)
+        .map(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()))
         .unwrap_or(false);
 
     if is_valid {
@@ -135,4 +146,28 @@ async fn require_mutation_bearer(
         HeaderValue::from_static("Bearer realm=\"azulejos-control-plane\""),
     );
     response
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constant_time_eq;
+
+    #[test]
+    fn constant_time_eq_checks_exact_match() {
+        assert!(constant_time_eq(b"Bearer secret", b"Bearer secret"));
+        assert!(!constant_time_eq(b"Bearer secret", b"Bearer secreX"));
+        assert!(!constant_time_eq(b"Bearer secret", b"Bearer short"));
+        assert!(constant_time_eq(b"", b""));
+    }
 }

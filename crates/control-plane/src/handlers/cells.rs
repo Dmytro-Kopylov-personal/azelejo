@@ -203,91 +203,86 @@ pub async fn invoke_cell(
         .await
         .map_err(ApiError::from)?;
 
-    // Load cell data now that we hold the Running claim.
-    let cell = state
-        .cell_registry
-        .get(&cell_id)
-        .await
-        .map_err(ApiError::from)?;
+    // Run everything while holding the Running claim so any early error
+    // always resets the cell back to Idle before returning.
+    let claimed_outcome: Result<(Cell, azulejos_core::transition::TransitionResult), ApiError> =
+        async {
+            let cell = state
+                .cell_registry
+                .get(&cell_id)
+                .await
+                .map_err(ApiError::from)?;
 
-    // Load current state
-    let current_state = state
-        .state_store
-        .load(&cell_id)
-        .await
-        .map_err(ApiError::from)?;
-    let expected_revision = current_state.revision;
+            let current_state = state
+                .state_store
+                .load(&cell_id)
+                .await
+                .map_err(ApiError::from)?;
+            let expected_revision = current_state.revision;
 
-    // Load WASM bytes
-    let wasm_bytes = state
-        .module_store
-        .load(&cell.module_id)
-        .await
-        .map_err(ApiError::from)?;
+            let wasm_bytes = state
+                .module_store
+                .load(&cell.module_id)
+                .await
+                .map_err(ApiError::from)?;
 
-    // Snapshot state data before it's moved into TransitionInput — needed later
-    // to compute state_after_digest from the patch without an extra DB round-trip.
-    let state_before_data = current_state.data.clone();
+            // Snapshot state data before it's moved into TransitionInput — needed later
+            // to compute state_after_digest from the patch without an extra DB round-trip.
+            let state_before_data = current_state.data.clone();
 
-    // Build transition input
-    let transition_input = TransitionInput {
-        cell_id: cell_id.clone(),
-        state_revision_expected: expected_revision,
-        state: current_state,
-        policy: cell.policy.clone(),
-        messages: vec![],
-        invocation: Some(InvocationPayload {
-            bytes: payload_bytes,
-        }),
-        tick: None,
-        context: ExecutionContext {
-            trace_id: TraceId::new(),
-            parent_transition_id: None,
-            triggered_at: Utc::now(),
-        },
-    };
+            let transition_input = TransitionInput {
+                cell_id: cell_id.clone(),
+                state_revision_expected: expected_revision,
+                state: current_state,
+                policy: cell.policy.clone(),
+                messages: vec![],
+                invocation: Some(InvocationPayload {
+                    bytes: payload_bytes,
+                }),
+                tick: None,
+                context: ExecutionContext {
+                    trace_id: TraceId::new(),
+                    parent_transition_id: None,
+                    triggered_at: Utc::now(),
+                },
+            };
 
-    // Execute WASM transition
-    let exec_result = state.runtime.execute(transition_input, &wasm_bytes).await;
+            let mut result = state
+                .runtime
+                .execute(transition_input, &wasm_bytes)
+                .await
+                .map_err(ApiError::from)?;
 
-    let mut result = exec_result.map_err(|e| {
-        // Attempt to reset cell to Idle on host-level error; log if that also fails.
-        let registry = Arc::clone(&state.cell_registry);
-        let cid = cell_id.clone();
-        tokio::spawn(async move {
-            if let Err(err) = registry.update_status(&cid, CellStatus::Idle).await {
-                tracing::error!(cell_id = %cid, error = %err, "failed to reset cell to Idle after host error");
+            // Commit state BEFORE resetting to Idle so no concurrent invoke
+            // can start on stale state while the commit is in flight.
+            if result.status == TransitionStatus::Ok {
+                state
+                    .state_store
+                    .commit(
+                        &cell_id,
+                        result.state_patch.clone(),
+                        expected_revision,
+                        result.transition_id.clone(),
+                    )
+                    .await
+                    .map_err(|e| ApiError::conflict(e.to_string()))?;
+
+                // Compute state_after_digest locally from the patch — avoids an extra
+                // DB round-trip and cannot silently produce a wrong digest if the load
+                // were to fail after a successful commit.
+                let new_data = result
+                    .state_patch
+                    .apply_to_data(&state_before_data)
+                    .map_err(|e| ApiError::internal(format!("post-patch digest error: {e}")))?;
+                result.state_after_digest = ContentDigest::of_json(&new_data)
+                    .map_err(|e| ApiError::internal(format!("post-patch digest error: {e}")))?;
             }
-        });
-        ApiError::from(e)
-    })?;
 
-    // Commit state BEFORE resetting to Idle so no concurrent invoke
-    // can start on stale state while the commit is in flight.
-    if result.status == TransitionStatus::Ok {
-        state
-            .state_store
-            .commit(
-                &cell_id,
-                result.state_patch.clone(),
-                expected_revision,
-                result.transition_id.clone(),
-            )
-            .await
-            .map_err(|e| ApiError::conflict(e.to_string()))?;
+            Ok((cell, result))
+        }
+        .await;
 
-        // Compute state_after_digest locally from the patch — avoids an extra
-        // DB round-trip and cannot silently produce a wrong digest if the load
-        // were to fail after a successful commit.
-        let new_data = result
-            .state_patch
-            .apply_to_data(&state_before_data)
-            .map_err(|e| ApiError::internal(format!("post-patch digest error: {e}")))?;
-        result.state_after_digest = ContentDigest::of_json(&new_data)
-            .map_err(|e| ApiError::internal(format!("post-patch digest error: {e}")))?;
-    }
-
-    // Only reset to Idle after the state commit has durably succeeded (or was skipped).
+    // Always reset to Idle once the state commit has completed or any step failed.
     if let Err(err) = state
         .cell_registry
         .update_status(&cell_id, CellStatus::Idle)
@@ -295,6 +290,8 @@ pub async fn invoke_cell(
     {
         tracing::error!(cell_id = %cell_id, error = %err, "failed to reset cell to Idle");
     }
+
+    let (cell, result) = claimed_outcome?;
 
     // Compute output_digest over the emitted messages the cell declared —
     // separating intent (what the cell said it wanted) from delivery reality.

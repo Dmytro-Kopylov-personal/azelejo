@@ -5,8 +5,8 @@ use axum::{
 };
 use azulejos_core::snapshot::{Snapshot, SnapshotId};
 use chrono::Utc;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use crate::handlers::ApiError;
 use crate::state::AppState;
@@ -173,10 +173,7 @@ pub async fn fork_snapshot(
         "snapshot forked"
     );
 
-    Ok((
-        StatusCode::CREATED,
-        Json(meta),
-    ))
+    Ok((StatusCode::CREATED, Json(meta)))
 }
 
 fn parse_snapshot_id(s: &str) -> Result<SnapshotId, ApiError> {

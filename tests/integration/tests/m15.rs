@@ -73,10 +73,7 @@ fn test_wasm_bytes() -> Vec<u8> {
     wat::parse_str(&wat).expect("WAT fixture must compile")
 }
 
-async fn post_module(
-    app: &axum::Router,
-    token: Option<&str>,
-) -> (StatusCode, serde_json::Value) {
+async fn post_module(app: &axum::Router, token: Option<&str>) -> (StatusCode, serde_json::Value) {
     let mut builder = Request::builder()
         .method("POST")
         .uri("/modules")
@@ -156,7 +153,10 @@ async fn test_read_routes_remain_accessible_without_token() {
 
     assert_eq!(resp.status(), StatusCode::OK);
     let body = collect_json(resp.into_body()).await;
-    assert!(body.as_array().is_some(), "expected cells list array: {body}");
+    assert!(
+        body.as_array().is_some(),
+        "expected cells list array: {body}"
+    );
 }
 
 #[tokio::test]

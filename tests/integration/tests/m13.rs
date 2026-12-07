@@ -527,7 +527,11 @@ async fn test_cell_suspend_scenario_recovers() {
     let scenario_id = registered["id"].as_str().expect("must have id").to_string();
 
     let (tick1_status, tick1_body) = post_tick(&app).await;
-    assert_eq!(tick1_status, StatusCode::OK, "first tick must succeed: {tick1_body}");
+    assert_eq!(
+        tick1_status,
+        StatusCode::OK,
+        "first tick must succeed: {tick1_body}"
+    );
     let results1 = tick1_body["results"].as_array().unwrap();
     let cell_result1 = results1
         .iter()
@@ -556,7 +560,11 @@ async fn test_cell_suspend_scenario_recovers() {
     );
 
     let (tick2_status, tick2_body) = post_tick(&app).await;
-    assert_eq!(tick2_status, StatusCode::OK, "second tick must succeed: {tick2_body}");
+    assert_eq!(
+        tick2_status,
+        StatusCode::OK,
+        "second tick must succeed: {tick2_body}"
+    );
     let results2 = tick2_body["results"].as_array().unwrap();
     let cell_result2 = results2
         .iter()

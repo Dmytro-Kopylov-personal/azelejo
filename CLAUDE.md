@@ -1,6 +1,6 @@
 # Azulejos — Claude Code context
 
-Experimental **cellular graph runtime**: WASM cells execute in isolated `tokio` tasks, state is SQLite-backed, messaging is governed by graph topology and policy, ticks run epochs in topological order. Reference server in `crates/control-plane`.
+Experimental **deterministic cellular graph runtime**: WASM cells execute via Wasmtime with fuel/memory/epoch limits, state and unsigned receipts are SQLite-backed, messaging is governed by graph topology and policy, and ticks run epochs in topological order (`POST /tick`) alongside direct invocation (`POST /cells/:id/invoke`). Reference server in `crates/control-plane`.
 
 ## Architecture invariants
 
@@ -23,7 +23,7 @@ Experimental **cellular graph runtime**: WASM cells execute in isolated `tokio` 
 | `state-store` | SQLite-backed cell state, patches, revision tracking, history |
 | `graph` | SQLite + petgraph: node/edge storage, interaction validation |
 | `messaging` | Bounded per-cell mailboxes (tokio mpsc), route validation, drop logging |
-| `cell-executor` | Per-cell tokio task, reactive waker, conflict retry |
+| `cell-executor` | Stub — reserved for future per-cell reactive waker tasks (v0 drives execution via `/tick` and `/invoke`) |
 | `policy` | Policy evaluation, rate limit tracking |
 | `audit` | SQLite append-only transition records and receipts |
 | `azulejos-mcp` | MCP server for LLM-driven cell execution |

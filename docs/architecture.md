@@ -13,8 +13,9 @@ As software becomes more autonomous, generated, and distributed across many smal
 a new runtime model: one where code runs as isolated cells inside a governed graph, evolves through
 explicit transitions, and can produce evidence of what ran, how it ran, and why.
 
-Azulejos is an experimental implementation of this model, called an **attested cellular graph
-runtime**.
+Azulejos is an experimental implementation of this model: a **deterministic cellular graph
+runtime** with content-addressed receipts (unsigned in v0, designed for future signing and
+attestation).
 
 ### 1.2 What Azulejos is not
 
@@ -299,11 +300,11 @@ Policy {
 
 Policy is content-addressed. The same policy document always has the same digest.
 
-**Policy immutability:** a cell's policy is immutable for its lifetime. There is no
-`PATCH /cells/:id/policy` endpoint. To change a cell's policy, terminate the cell and create a
-new one with the desired policy. This is intentional: a running cell's behaviour must be
-predictable from its policy at creation time. In-flight transitions always execute under the
-policy that was active when the transition began.
+**Policy versioning:** policies themselves are immutable, content-addressed documents. Replacing a
+cell's policy via `PUT /cells/:id/policy` creates a new `Policy` with a new `policy_digest` and
+attaches it to future transitions. In-flight transitions execute under the policy snapshot taken
+when the transition began, and historical receipts keep referencing the `policy_digest` active at
+the time they ran.
 
 ### 2.9 Receipt
 
@@ -585,6 +586,10 @@ on restart, making the trust model non-functional.
 
 ### 3.7 Cell Executor
 
+> **v0 implementation status:** `crates/cell-executor` is currently a stub. In v0, message draining
+> and multi-cell execution run via `POST /tick` (§4.2) and direct `POST /cells/:id/invoke` (§4.1
+> Path A). The per-cell reactive waker design below describes the intended autonomous mode.
+
 **Responsibility:** the reactive waker — the mechanism that makes the system event-driven.
 
 This is a dedicated component, not an implementation detail. It is what "async/reactive" means
@@ -632,9 +637,11 @@ eliminates concurrent state mutation within a single cell.
 
 ## 4. Execution Flow
 
-### 4.1 Async / Reactive mode (v0)
+### 4.1 Direct invocation and planned reactive mode
 
-This is the only supported execution mode in v0. Two entry paths feed the same execution core:
+Two entry paths are defined in the model. In v0, **Path A** (`POST /cells/:id/invoke`) and **Tick
+mode** (§4.2, `POST /tick`) are implemented; **Path B** (autonomous wake-on-message via
+`crates/cell-executor`) is stubbed.
 
 **Path A — Direct invocation** (external caller via Control Plane HTTP):
 ```

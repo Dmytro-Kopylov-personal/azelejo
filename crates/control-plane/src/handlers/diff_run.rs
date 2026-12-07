@@ -261,9 +261,14 @@ async fn run_one_branch_tick(
         }) {
             let expires_now = matches!(
                 suspend_scenario,
-                FailureScenario::CellSuspend { remaining_ticks: 1, .. }
+                FailureScenario::CellSuspend {
+                    remaining_ticks: 1,
+                    ..
+                }
             );
-            let _ = cell_registry.update_status(cell_id, CellStatus::Suspended).await;
+            let _ = cell_registry
+                .update_status(cell_id, CellStatus::Suspended)
+                .await;
             if expires_now {
                 let _ = cell_registry.update_status(cell_id, CellStatus::Idle).await;
             }
@@ -271,6 +276,7 @@ async fn run_one_branch_tick(
                 cell_id: cell_id.0.to_string(),
                 skipped: true,
                 failed: false,
+                transition_id: None,
             });
             continue;
         }
@@ -430,8 +436,12 @@ async fn run_one_branch_tick(
     }
 
     scenarios.retain_mut(|scenario| match scenario {
-        FailureScenario::CellFault { remaining_ticks, .. }
-        | FailureScenario::CellSuspend { remaining_ticks, .. } => {
+        FailureScenario::CellFault {
+            remaining_ticks, ..
+        }
+        | FailureScenario::CellSuspend {
+            remaining_ticks, ..
+        } => {
             *remaining_ticks = remaining_ticks.saturating_sub(1);
             *remaining_ticks > 0
         }
@@ -439,7 +449,11 @@ async fn run_one_branch_tick(
         FailureScenario::MessageDrop { .. } | FailureScenario::FuelReduction { .. } => true,
     });
 
-    Ok(TickEpochRecord { epoch, cell_results, dropped_messages })
+    Ok(TickEpochRecord {
+        epoch,
+        cell_results,
+        dropped_messages,
+    })
 }
 
 // ── Diff computation ──────────────────────────────────────────────────────────

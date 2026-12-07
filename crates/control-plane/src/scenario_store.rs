@@ -88,7 +88,10 @@ impl ScenarioStore for InMemoryScenarioStore {
     fn decrement_cell_suspend(&self, id: ScenarioId) {
         let mut map = self.inner.lock().unwrap();
         let remove = if let Some(reg) = map.get_mut(&id) {
-            if let FailureScenario::CellSuspend { remaining_ticks, .. } = &mut reg.scenario {
+            if let FailureScenario::CellSuspend {
+                remaining_ticks, ..
+            } = &mut reg.scenario
+            {
                 *remaining_ticks = remaining_ticks.saturating_sub(1);
                 *remaining_ticks == 0
             } else {
@@ -261,7 +264,10 @@ impl ScenarioStore for SqliteScenarioStore {
         };
         let mut remove = false;
         if let Some(reg) = map.get_mut(&id) {
-            if let FailureScenario::CellSuspend { remaining_ticks, .. } = &mut reg.scenario {
+            if let FailureScenario::CellSuspend {
+                remaining_ticks, ..
+            } = &mut reg.scenario
+            {
                 *remaining_ticks = remaining_ticks.saturating_sub(1);
                 remove = *remaining_ticks == 0;
             }

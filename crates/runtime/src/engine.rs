@@ -8,9 +8,12 @@ use base64::Engine as _;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tracing::debug;
+
+/// Resolution of the wasmtime epoch-interruption ticker.
+const EPOCH_TICK_MS: u64 = 10;
 
 // ── WASM I/O types ──────────────────────────────────────────────────────────
 
@@ -78,26 +81,113 @@ enum ExecOutcome {
 
 // ── Engine ───────────────────────────────────────────────────────────────────
 
+#[derive(Default)]
+struct EpochTickerState {
+    active: usize,
+    shutdown: bool,
+}
+
+struct EpochGuard {
+    ticker: Arc<(Mutex<EpochTickerState>, Condvar)>,
+}
+
+impl EpochGuard {
+    fn acquire(ticker: Arc<(Mutex<EpochTickerState>, Condvar)>) -> Self {
+        if let Ok(mut guard) = ticker.0.lock() {
+            guard.active += 1;
+            ticker.1.notify_one();
+        }
+        Self { ticker }
+    }
+}
+
+impl Drop for EpochGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.ticker.0.lock() {
+            guard.active = guard.active.saturating_sub(1);
+        }
+    }
+}
+
 /// wasmtime-backed WASM runtime.
 ///
 /// Compiled `wasmtime::Module` objects are cached by `ModuleId` in a `Mutex<HashMap>`.
 /// Instantiation is cheap and occurs fresh per transition; compilation is expensive
 /// and is cached across transitions.
+///
+/// Wall-time limits are enforced via wasmtime epoch interruption: a lightweight
+/// background thread increments the engine epoch every [`EPOCH_TICK_MS`] while at
+/// least one execution is active, and parks when idle.
 pub struct WasmtimeEngine {
     engine: wasmtime::Engine,
     module_cache: Arc<Mutex<HashMap<ModuleId, Arc<wasmtime::Module>>>>,
+    epoch_ticker: Arc<(Mutex<EpochTickerState>, Condvar)>,
+    epoch_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for WasmtimeEngine {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.epoch_ticker.0.lock() {
+            guard.shutdown = true;
+            self.epoch_ticker.1.notify_one();
+        }
+        if let Some(handle) = self.epoch_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl WasmtimeEngine {
-    /// Create a new engine with fuel metering enabled.
+    /// Create a new engine with fuel metering and epoch interruption enabled.
     pub fn new() -> Result<Self> {
         let mut config = wasmtime::Config::new();
         config.consume_fuel(true);
+        config.epoch_interruption(true);
         let engine = wasmtime::Engine::new(&config)
             .map_err(|e| AzulejosError::Internal(format!("wasmtime engine init failed: {e}")))?;
+
+        let epoch_ticker = Arc::new((Mutex::new(EpochTickerState::default()), Condvar::new()));
+        let ticker_clone = Arc::clone(&epoch_ticker);
+        let engine_clone = engine.clone();
+        let epoch_thread = std::thread::Builder::new()
+            .name("azulejos-wasm-epoch".into())
+            .spawn(move || {
+                let (lock, cvar) = &*ticker_clone;
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                loop {
+                    while !guard.shutdown && guard.active == 0 {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.shutdown {
+                        break;
+                    }
+                    let (g, _) =
+                        match cvar.wait_timeout(guard, Duration::from_millis(EPOCH_TICK_MS)) {
+                            Ok(res) => res,
+                            Err(_) => return,
+                        };
+                    guard = g;
+                    if guard.shutdown {
+                        break;
+                    }
+                    if guard.active > 0 {
+                        engine_clone.increment_epoch();
+                    }
+                }
+            })
+            .map_err(|e| AzulejosError::Internal(format!("epoch ticker spawn failed: {e}")))?;
+
         Ok(Self {
             engine,
             module_cache: Arc::new(Mutex::new(HashMap::new())),
+            epoch_ticker,
+            epoch_thread: Some(epoch_thread),
         })
     }
 
@@ -202,9 +292,16 @@ impl crate::WasmRuntime for WasmtimeEngine {
 
         Self::ensure_deterministic_module(&module)?;
 
-        // Execute synchronously in a blocking thread, wrapped in a time-limit future
+        // Execute synchronously in a blocking thread with wasmtime epoch interruption
+        // so wall-time limits actually cancel runaway WASM loops instead of leaking threads.
         let engine_clone = self.engine.clone();
         let memory_limit_bytes = input.policy.memory_limit_bytes;
+        let epoch_ticks = input
+            .policy
+            .time_limit_ms
+            .div_ceil(EPOCH_TICK_MS)
+            .saturating_add(1);
+        let _epoch_guard = EpochGuard::acquire(Arc::clone(&self.epoch_ticker));
         let exec_future = tokio::task::spawn_blocking(move || {
             run_in_wasm(
                 engine_clone,
@@ -212,10 +309,17 @@ impl crate::WasmRuntime for WasmtimeEngine {
                 input_json,
                 fuel_limit,
                 memory_limit_bytes,
+                epoch_ticks,
             )
         });
 
-        let join_result = tokio::time::timeout(time_limit, exec_future).await;
+        // Belt-and-suspenders outer timeout with small grace window so epoch
+        // interruption normally triggers first and cleans up the blocking thread.
+        let join_result = tokio::time::timeout(
+            time_limit + Duration::from_millis(EPOCH_TICK_MS * 5),
+            exec_future,
+        )
+        .await;
 
         let duration_ns = start_total.elapsed().as_nanos() as u64;
 
@@ -335,6 +439,7 @@ fn run_in_wasm(
     input_json: Vec<u8>,
     fuel_limit: u64,
     memory_limit_bytes: u64,
+    epoch_ticks: u64,
 ) -> ExecOutcome {
     // Enforce memory limit via wasmtime ResourceLimiter.
     let mut store = wasmtime::Store::new(
@@ -344,6 +449,8 @@ fn run_in_wasm(
         },
     );
     store.limiter(|state| state as &mut dyn wasmtime::ResourceLimiter);
+    store.set_epoch_deadline(epoch_ticks);
+    store.epoch_deadline_trap();
     if let Err(e) = store.set_fuel(fuel_limit) {
         return ExecOutcome::HostError(format!("set_fuel failed: {e}"));
     }
@@ -419,18 +526,84 @@ fn run_in_wasm(
 /// across wasmtime version upgrades.
 fn classify_wasm_error(e: anyhow::Error) -> ExecOutcome {
     use wasmtime::Trap;
-    let status = if e
-        .downcast_ref::<Trap>()
-        .map(|t| *t == Trap::OutOfFuel)
-        .unwrap_or(false)
-    {
-        TransitionStatus::LimitExceeded {
+    let status = match e.downcast_ref::<Trap>() {
+        Some(Trap::OutOfFuel) => TransitionStatus::LimitExceeded {
             limit: LimitKind::Fuel,
-        }
-    } else {
-        TransitionStatus::Panicked {
+        },
+        Some(Trap::Interrupt) => TransitionStatus::LimitExceeded {
+            limit: LimitKind::Time,
+        },
+        _ => TransitionStatus::Panicked {
             trap: e.to_string(),
-        }
+        },
     };
     ExecOutcome::Limited { status }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WasmRuntime;
+    use azulejos_core::ids::{CellId, ContentDigest, TraceId};
+    use azulejos_core::policy::Policy;
+    use azulejos_core::state::CellState;
+    use azulejos_core::transition::ExecutionContext;
+
+    #[tokio::test]
+    async fn wall_time_limit_interrupts_infinite_loop() {
+        let engine = WasmtimeEngine::new().expect("engine init");
+        // Infinite loop in `run` with high fuel budget so epoch interruption must trigger first.
+        let wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "alloc") (param i32) (result i32)
+                i32.const 1024)
+              (func (export "run") (param i32 i32) (result i64)
+                (loop $l
+                  br $l)
+                i64.const 0))
+        "#;
+
+        let cell_id = CellId::new();
+        let mut spec = Policy::default_worker().expect("default policy").spec();
+        spec.fuel_limit = u64::MAX / 2;
+        spec.time_limit_ms = 30;
+        let policy = Policy::new(spec).expect("policy");
+
+        let state = CellState {
+            cell_id: cell_id.clone(),
+            revision: 0,
+            data: BTreeMap::new(),
+            digest: ContentDigest::of_json(&BTreeMap::<String, StateValue>::new()).expect("digest"),
+            updated_at: Utc::now(),
+            updated_by: TransitionId::new(),
+        };
+
+        let input = TransitionInput {
+            cell_id,
+            state_revision_expected: 0,
+            state,
+            policy,
+            messages: vec![],
+            invocation: None,
+            tick: None,
+            context: ExecutionContext {
+                trace_id: TraceId::new(),
+                parent_transition_id: None,
+                triggered_at: Utc::now(),
+            },
+        };
+
+        let result = engine
+            .execute(input, wat.as_bytes())
+            .await
+            .expect("execute returns Ok(TransitionResult)");
+
+        assert_eq!(
+            result.status,
+            TransitionStatus::LimitExceeded {
+                limit: LimitKind::Time
+            }
+        );
+    }
 }

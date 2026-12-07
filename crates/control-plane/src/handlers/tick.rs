@@ -148,15 +148,23 @@ pub(crate) async fn run_tick_inner(
         }) {
             let expires_now = matches!(
                 &suspend_scenario.scenario,
-                azulejos_core::simulation::FailureScenario::CellSuspend { remaining_ticks: 1, .. }
+                azulejos_core::simulation::FailureScenario::CellSuspend {
+                    remaining_ticks: 1,
+                    ..
+                }
             );
             let _ = state
                 .cell_registry
                 .update_status(&cell_id, CellStatus::Suspended)
                 .await;
-            state.scenario_store.decrement_cell_suspend(suspend_scenario.id);
+            state
+                .scenario_store
+                .decrement_cell_suspend(suspend_scenario.id);
             if expires_now {
-                let _ = state.cell_registry.update_status(&cell_id, CellStatus::Idle).await;
+                let _ = state
+                    .cell_registry
+                    .update_status(&cell_id, CellStatus::Idle)
+                    .await;
             }
             results.push(CellTickResult {
                 cell_id: cell_id.0.to_string(),

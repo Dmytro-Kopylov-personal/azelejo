@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Dmytro-Kopylov-personal/azelejo/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Dmytro-Kopylov-personal/azelejo/actions/workflows/ci.yml)
 
-**Azulejos** is an experimental implementation of an **attested cellular graph runtime**.
+**Azulejos** is an experimental **deterministic cellular graph runtime** with content-addressed execution receipts (unsigned in v0, structured for future signing and attestation).
 
 It explores a runtime model where small WASM programs execute as isolated **cells**, cells form governed **graphs**, and system behavior emerges through explicit **state transitions**, **messaging**, and **policy-bound interaction**.
 
@@ -225,21 +225,13 @@ Execution produces a transition result, which may include:
 - logs / metrics
 - status
 
-### Initial execution mode
-The first implementation should use **async/reactive execution**:
+### Execution modes (v0 status)
 
-- a cell is triggered by a message or invocation
-- it runs against current state
-- it proposes a transition
-- the runtime validates and commits the result
+In v0, execution is driven explicitly through the HTTP control plane:
 
-### Tick / epoch execution mode
-
-Both execution modes are implemented:
-
-**Async/reactive** — a cell is triggered by a message or direct invocation, runs against current state, and the runtime validates and commits the result.
-
-**Tick/epoch** (`POST /tick`) — advances a global epoch counter and executes all Idle cells in topological order (sources before sinks). Each cell receives a `TickPayload { epoch }` so WASM modules can distinguish tick-triggered transitions from direct invocations. The tick is serialized (only one epoch executes at a time) and returns per-cell results including transition IDs and skip reasons.
+- **Direct invocation (`POST /cells/:id/invoke`)** — executes a single cell against its current state and an invocation payload, commits the resulting patch, and records an unsigned content-addressed receipt.
+- **Tick / epoch mode (`POST /tick`)** — advances a global epoch counter and executes all `Idle` cells in topological order (sources before sinks), draining each cell's mailbox before execution. Each cell receives a `TickPayload { epoch }` so WASM modules can distinguish tick-triggered transitions from direct invocations. Ticks are serialized (`423 Locked` on concurrent tick) and return per-cell results including transition IDs and skip reasons.
+- **Autonomous reactive executor (`crates/cell-executor`)** — currently a stub. Automatic background wake-on-message tasks are designed in `docs/architecture.md` but not yet wired in v0; messages enqueued via `POST /messages` or emitted during transitions are consumed on `POST /tick`.
 
 ---
 
