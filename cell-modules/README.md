@@ -1,71 +1,70 @@
 # cell-modules
 
-Standalone Azulejos cell module examples — ready to compile and upload to any
-Azulejos control-plane.
+Standalone Azulejos WASM cell module examples ready to compile and upload to any Azulejos control-plane.
 
 ## What's here
 
 | Path | Format | Description |
-|------|--------|-------------|
-| [`counter.wat`](counter.wat) | WebAssembly Text | Static counter — always increments `count` by 1. Hardcoded output, no JSON parsing. |
-| [`counter-rs/`](counter-rs/) | Rust → WASM | Dynamic counter — reads `state["count"]` from WasmInput, emits a log with before/after values. |
-
-## Which one should I use?
-
-- **Learning the ABI?** Start with `counter.wat` — every line is annotated and
-  there's no language runtime in the way.
-- **Writing a real cell?** Use `counter-rs/` as your starting point — it shows
-  the full `alloc`/`run` pattern with proper JSON parsing and a no_std bump
-  allocator you can copy verbatim.
+|---|---|---|
+| [`counter.wat`](counter.wat) | WebAssembly Text (WAT) | Static counter — always increments `count` by 1 and logs `"tick"` (68-byte `WasmOutput`). |
+| [`counter-rs/`](counter-rs/) | Rust (`no_std` `cdylib`) → WASM | Dynamic counter — parses `WasmInput`, reads `state["count"]` and `tick_epoch`, increments `count` by 1, and emits a formatted log. |
 
 ## Building
 
 ### WAT module
 
-```sh
-# requires wat2wasm from the wabt toolkit
-wat2wasm counter.wat -o counter.wasm
+```bash
+# Using wat2wasm from wabt:
+wat2wasm cell-modules/counter.wat -o counter.wasm
 ```
 
-Or load it directly from a Rust host without compiling:
+Or parse in Rust with the `wat` crate:
 
 ```rust
 let wasm = wat::parse_file("cell-modules/counter.wat")?;
 ```
 
-### Rust module
+### Rust module (`counter-rs`)
 
-`counter-rs` is a standalone crate (not in the root `cargo` workspace). Build from its directory:
+`counter-rs` is a standalone crate excluded from the root workspace:
 
-```sh
-cd counter-rs
+```bash
+cd cell-modules/counter-rs
 rustup target add wasm32-unknown-unknown
 cargo build --release --target wasm32-unknown-unknown
-# → target/wasm32-unknown-unknown/release/counter_rs.wasm
+# Output: target/wasm32-unknown-unknown/release/counter_rs.wasm
 ```
 
-## Uploading to Azulejos
+## Uploading and running
 
-Once you have a `.wasm` file, upload it:
+With the control-plane running (`AZULEJOS_AUTH_TOKEN=dev-local-token cargo run -p control-plane` on `http://127.0.0.1:3000`):
 
-```sh
-curl -X POST http://localhost:7777/modules \
+```bash
+AUTH="Authorization: Bearer dev-local-token"
+
+MODULE_ID=$(curl -s -X POST http://127.0.0.1:3000/modules \
+  -H "$AUTH" \
   -H "Content-Type: application/octet-stream" \
-  --data-binary @counter.wasm
-# → { "module_id": "mod_…" }
-```
+  --data-binary @counter.wasm | jq -r '.module_id')
 
-Then create a cell that uses it:
-
-```sh
-curl -X POST http://localhost:7777/cells \
+curl -s -X POST http://127.0.0.1:3000/cells \
+  -H "$AUTH" \
   -H "Content-Type: application/json" \
-  -d '{
-    "module_id": "mod_…",
-    "label": "my-counter",
-    "role": "Worker",
-    "policy": { "max_fuel": 100000, "max_memory_bytes": 2097152, "max_duration_ms": 100 }
-  }'
+  -d "{
+    \"module_id\": \"$MODULE_ID\",
+    \"role\": \"Worker\",
+    \"policy\": {
+      \"id\": \"\",
+      \"memory_limit_bytes\": 67108864,
+      \"time_limit_ms\": 5000,
+      \"fuel_limit\": 1000000000,
+      \"mailbox_capacity\": 256,
+      \"allowed_channels\": [],
+      \"state_permissions\": \"ReadWrite\",
+      \"allowed_effects\": [],
+      \"digest\": \"\"
+    }
+  }"
 ```
 
-See `docs/quickstart.md` for a complete end-to-end walkthrough.
+See [`docs/quickstart.md`](../docs/quickstart.md) for a complete walkthrough, or run `cargo run -p standalone-cell` for a zero-setup in-process demo.

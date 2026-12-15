@@ -1,322 +1,58 @@
 # Azulejos — Strategic Roadmap
 
-**Status:** Draft v0.1
-**Scope:** Post-v0 architectural direction and development priorities
-**Audience:** Runtime developers, distributed systems researchers, infrastructure engineers
+**Scope:** As-built status and post-v0 architectural direction.
 
 ---
 
-## 1. Executive Summary
+## 1. Summary
 
-Azulejos is an **attested cellular graph runtime** designed to explore governed, deterministic, and auditable distributed execution.
+Azulejos is an experimental **deterministic cellular graph runtime** with content-addressed execution receipts (unsigned in v0, structured for future signing and attestation).
 
-With the successful implementation of structured cell transitions, governed messaging, persistent state and receipts, and deterministic **tick execution mode**, Azulejos has crossed a major architectural threshold: it is no longer only an execution runtime, but the foundation of a **deterministic computational fabric**.
-
-This document proposes a multi-phase roadmap to evolve Azulejos from:
-
-> experimental runtime → simulation-capable execution platform → verifiable distributed system model.
-
-The goal is not to maximize features, but to maximize **conceptual clarity and architectural leverage**.
+The v0 codebase validates the core runtime loop: isolated WASM cells under Wasmtime limits, SQLite-backed versioned state and Merkle-chained audit records, graph- and policy-governed messaging, canonical epoch ticks, snapshots and replay, policy simulation, failure injection, differential runs, invariants, a browser Visual Flight Recorder, terminal/3D visualizers, and a stdio MCP server.
 
 ---
 
-## 2. Current State Assessment
+## 2. As-Built Status vs Future Work
 
-### 2.1 Core Runtime Model
+### Phase I — Visibility and Replay *(Implemented in v0)*
 
-- WASM-based isolated cells with explicit state transitions
-- Patch-based state mutation with revision tracking
-- Content-addressed modules and policies
-- Sequential per-cell execution with fuel and time limits
+- **Snapshot system:** `POST /snapshots`, `GET /snapshots`, `GET /snapshots/:id`, `POST /snapshots/:id/restore`, `POST /snapshots/:id/fork` (in-memory in `azulejos` binary; SQLite-backed in durable `azulejos-mcp` sandboxes).
+- **Deterministic replay:** `POST /replay` restores a snapshot and executes `1..=100` ticks without writing to the audit log.
+- **Determinism enforcement:** upload- and runtime-time zero-host-import enforcement, Cranelift NaN canonicalization, `BTreeMap` state digests, and canonical Kahn topological ordering.
+- **Visualizers & Flight Recorder:** `GET /recorder` (embedded HTML dashboard with epoch playback), `examples/viz-terminal` (ratatui TUI), and `examples/viz-3d` (3D browser viewer).
+- **Remaining in Phase I:** durable SQLite snapshot/history/epoch wiring in the standalone `azulejos` binary (currently in-memory there, SQLite-backed in `azulejos-mcp`), and step-by-step replay by transition ID.
 
-### 2.2 Governed Interaction Model
+### Phase II — Execution Governance *(Implemented in v0)*
 
-- Graph-defined topology with typed edges
-- Policy-gated communication and bounded mailboxes
-- Channel-based messaging validated against graph routes
+- **Policy rules & capabilities:** `PolicyRule` (`ChannelRateLimit`, `StateWriteGuard`, `ChannelAllow`, `ChannelDeny`), `ChannelCapability` (`can_send`/`can_receive`), and `StateKeyPermission` per-key overrides.
+- **Dynamic policy updates & lifecycle admin:** `GET/PUT /cells/:id/policy`, `POST /cells/:id/suspend`, `restart`, `terminate`, and `POST /cells/:id/action` for supervisors.
+- **Policy simulation:** `POST /simulate` dry-runs baseline vs variant `PolicySpec` for a cell without mutating state.
+- **Remaining in Phase II:** multi-step stateful progression in `POST /simulate` (currently validates `1..=10` and runs 1 dry-run transition) and topology-aware policy predicates.
 
-### 2.3 Audit and Receipt Model
+### Phase III — Simulation and Experimentation *(Implemented in v0)*
 
-- Transition-level logging with state-before/state-after digests
-- Message delivery outcomes and trace linkage
-- Execution provenance as a first-class output
+- **Failure injection:** `/scenarios` CRUD supporting `MessageDrop`, `CellFault`, `CellSuspend`, `MailboxFlood`, and `FuelReduction`.
+- **Differential execution:** `POST /diff-run` compares isolated baseline vs variant branches from a snapshot (`1..=20` ticks) with scenario injection and per-cell policy overrides.
+- **Invariant toolkit:** `/invariants` CRUD and `POST /invariants/:id/check` supporting `NoDroppedMessages`, `StateKeyEquals`, and `CellNotTerminated`.
+- **Remaining in Phase III:** richer branch parity in `diff-run` (e.g. `MailboxFlood` and graph-route validation inside isolated branches) and additional invariant predicates.
 
-### 2.4 Tick Execution Mode
+### Phase IV — Trust, Reactive Execution & Distributed Semantics *(Planned / Research)*
 
-- Global epoch counter with atomic increment
-- Topological execution order (sources before sinks)
-- Mailbox draining per tick; tick-aware WASM payloads
-- Serialized tick locking (one epoch at a time)
-- Full pipeline: execute → state commit → message routing → receipt
+Not implemented in v0:
 
-### 2.5 Visualization (early)
-
-Two example-level visualization tools exist:
-
-- `examples/viz-terminal` — TUI graph explorer using `ratatui`
-- `examples/viz-3d` — 3D topology viewer
-
-These are starting points, not production-quality tools. Phase I builds on them.
+1. **Cryptographic signing & attestation:** Ed25519 (or similar) signatures on modules, policies, and receipts (`Receipt` has a reserved signing extension point); measured runtime identity / TEE attestation.
+2. **Reactive `cell-executor`:** replacing the `crates/cell-executor` stub with per-cell background `tokio` waker tasks for autonomous message-driven execution alongside tick mode.
+3. **Observability metrics:** structured Prometheus/OpenTelemetry metrics (transition latency histograms, mailbox depth, drop counters).
+4. **WIT / Component Model ABI:** typed guest/host interface replacing the conventional `memory`/`alloc`/`run` JSON ABI, plus a guest SDK crate.
+5. **Multi-node federation & local tick domains:** long-term research requiring a distributed persistence and synchronization model beyond single-node SQLite.
 
 ---
 
-## 3. Strategic Vision
+## 3. Design Principles
 
-Azulejos should evolve toward:
+All future work is evaluated against four principles:
 
-> **A deterministic, policy-governed execution fabric capable of replayable distributed computation.**
-
-Its identity is defined by four properties:
-
-- **Determinism** — identical inputs produce identical outputs and receipts
-- **Governance** — all interaction is declared, validated, and auditable
-- **Traceability** — execution history is inspectable and replayable
-- **Boundedness** — all resources (queues, memory, time, mailboxes) are bounded
-
-These properties distinguish Azulejos from generic WASM hosts, workflow engines, and container runtimes.
-
----
-
-## 4. Design Principles
-
-All future development should be evaluated against these principles.
-
-### 4.1 Determinism First
-
-Given identical initial state, graph topology, input messages, and module bytes, the system must produce identical outputs and receipts.
-
-**Important caveat:** Determinism is not guaranteed automatically. WASM modules must not rely on wall-clock time, randomness, or non-deterministic host calls. Future work should define and enforce a determinism contract for modules — likely a restricted host function interface and a canonical execution ABI.
-
-### 4.2 Observability as a Primary Capability
-
-Every tick, transition, and message should be inspectable, visualizable, and replayable. Systems that cannot be observed cannot be reasoned about.
-
-### 4.3 Bounded Execution
-
-All components must remain bounded: queues, memory, execution time, mailbox size. Boundedness is essential for safety and reproducibility.
-
-### 4.4 Explicit Governance
-
-No implicit communication. All interaction must be declared, validated, and auditable.
-
----
-
-## 5. Roadmap Phases
-
-The roadmap is organized into four phases. Each phase builds structural capability rather than feature surface.
-
----
-
-## Phase I — Visibility and Replay
-
-**Priority:** Critical
-**Objective:** Make execution observable and reproducible.
-**Done when:** A full epoch sequence can be recorded and replayed step-by-step from a snapshot with identical results.
-
-### 5.1 Snapshot System
-
-Introduce snapshot, restore, and fork operations at the epoch boundary:
-
-```
-snapshot(epoch) → SnapshotId
-restore(SnapshotId) → runtime state
-fork(SnapshotId)   → new isolated runtime from that state
-```
-
-This is a prerequisite for replay and simulation. Snapshots should capture: all cell states, graph topology, mailbox contents, and epoch counter.
-
-### 5.2 Deterministic Replay Engine
-
-Build on the snapshot system to support:
-
-- replay by epoch range
-- replay by transition ID
-- step-by-step execution with pause/inspect
-
-Replay requires that the module determinism contract (§4.1) is respected. Document what WASM modules must and must not do to be replayable.
-
-### 5.3 Tick Timeline Viewer
-
-Extend the existing `viz-terminal` and `viz-3d` examples into a proper tick timeline view:
-
-- ordered execution sequence per epoch
-- message propagation across cells
-- state mutation diffs per transition
-- epoch-by-epoch navigation
-
-Build on the existing TUI infrastructure in `examples/viz-terminal` rather than starting from scratch.
-
-### 5.4 Visual Graph Runtime Explorer
-
-Evolve the existing visualization examples into a runtime-connected graph explorer:
-
-- live cell status and roles
-- active/inactive edges
-- mailbox depths
-- execution order overlay per tick
-
----
-
-## Phase II — Execution Governance
-
-**Priority:** High
-**Objective:** Expand policy and control semantics.
-**Done when:** Policies can express conditional rules and can be tested in simulation without running production cells.
-
-### 6.1 Policy Evaluation Engine
-
-Move from static policy fields to programmable policy evaluation. Future policies should be able to express:
-
-- conditional permissions (e.g., allow write only if revision < N)
-- rate limits per channel
-- topology-aware constraints
-
-### 6.2 Capability-Based Security Model
-
-Replace broad state and messaging permissions with scoped capabilities:
-
-- per-channel messaging rights
-- read vs. read-write vs. none state access
-- lifecycle control (suspend, restart, terminate)
-
-### 6.3 Policy Simulation Mode
-
-Allow running a cell or subgraph under a variant policy and comparing results against baseline:
-
-```
-simulate(cell_id, policy_variant, inputs) → TransitionResult
-diff(baseline_result, simulation_result)
-```
-
-This enables policy testing and governance validation before deployment.
-
----
-
-## Phase III — Simulation and Experimentation
-
-**Priority:** High
-**Objective:** Transform the runtime into a controlled experimental platform.
-**Done when:** A graph can be run under injected failure conditions and the results compared to a clean baseline.
-
-### 7.1 Failure Injection Framework
-
-Support controlled simulation of:
-
-- message loss and delay
-- policy rejection
-- resource exhaustion (fuel, memory, mailbox)
-- cell suspension and recovery
-
-### 7.2 Differential Execution Engine
-
-Run identical systems with variant policies, inputs, or topology and compare transition outputs. This enables controlled behavioral experiments.
-
-### 7.3 Execution Invariant Toolkit
-
-Support asserting invariants across epochs:
-
-- state convergence checks
-- message delivery guarantees
-- topology constraint validation
-
-This evolves Azulejos into a deterministic testing platform for distributed system properties.
-
----
-
-## Phase IV — Distributed Semantics
-
-**Priority:** Long-term research
-**Objective:** Explore multi-node execution while preserving deterministic semantics.
-**Done when:** Two runtime instances can exchange messages and synchronize epoch state with verifiable receipts on both sides.
-
-> **Note:** This phase requires rethinking the persistence model (currently SQLite, single-node). Federation should not be attempted before Phase I and II are stable. The complexity here is significant — treat this as multi-year research, not a near-term feature.
-
-### 8.1 Multi-Node Federation
-
-Enable multiple runtime instances to share graph fragments and exchange messages while preserving policy enforcement and deterministic semantics.
-
-### 8.2 Local Tick Domains
-
-Support independent subgraph clocks and partial execution domains to reduce global coordination requirements.
-
-### 8.3 Verifiable Execution Receipts
-
-Extend the existing receipt model with signing and cryptographic verification:
-
-- receipt signing by runtime identity
-- replay proof generation
-- cross-node receipt verification
-
----
-
-## 6. Supporting Work
-
-### 6.1 Module Determinism Contract
-
-Document and enforce what WASM modules must satisfy to be considered deterministic and replayable. This is a prerequisite for Phase I replay and trust claims.
-
-### 6.2 Runtime Metrics Layer
-
-Add structured metrics:
-
-- transition latency histograms
-- mailbox utilization per cell
-- policy enforcement statistics
-- tick duration and cell skip rates
-
-### 6.3 Module Provenance Tracking
-
-Track module origin, version lineage, and eventual signature chain. This strengthens trust workflows for Phase IV.
-
----
-
-## 7. Long-Term Research Directions
-
-These areas are exploratory — not committed roadmap items.
-
-### 7.1 Deterministic Distributed Execution
-
-Research synchronized epoch propagation across nodes, deterministic network semantics, and distributed replay models. This intersects with distributed databases, simulation engines, and consensus research.
-
-### 7.2 Autonomous and Adaptive Topologies
-
-Explore self-managing cell populations, adaptive topology evolution, and self-healing execution graphs. This is speculative — worth noting as a direction, not a plan.
-
----
-
-## 8. Recommended Implementation Order
-
-1. Module determinism contract (foundational for all replay claims)
-2. Snapshot system (prerequisite for replay)
-3. Deterministic replay engine
-4. Tick timeline viewer (extend `viz-terminal`)
-5. Visual graph runtime explorer (extend `viz-3d`)
-6. Policy evaluation engine
-7. Failure injection framework
-8. Differential execution engine
-9. Federation layer (Phase IV, only after the above are stable)
-
----
-
-## 9. Risks and Mitigations
-
-| Risk | Mitigation |
-|------|------------|
-| Determinism claims without enforcement | Define and document module determinism contract before building replay |
-| Federation complexity swamping core work | Keep Phase IV explicitly long-term; protect Phase I–III scope |
-| Visualization diverges from runtime | Keep viz examples runtime-connected from the start, not offline renderers |
-| Feature bloat diluting core model | Evaluate every addition against the four design principles (§4) |
-| Replay semantics drift | Treat snapshot format as a versioned artifact from day one |
-
----
-
-## 10. Success Criteria
-
-Azulejos is succeeding if it can:
-
-1. Replay any past epoch sequence from a snapshot with bit-identical results
-2. Visually trace any transition through the graph with full state diffs
-3. Run governance experiments by swapping policy variants without touching cell code
-4. Produce receipts that can be verified externally without access to the runtime
-
-Success is measured by **clarity of execution semantics**, not by scale or feature count.
+1. **Determinism first** — identical initial state, topology, inputs, and WASM bytes must yield identical state digests.
+2. **Observability as a primary capability** — every tick, transition, drop, and state diff must be inspectable.
+3. **Bounded execution** — every queue, memory pool, table, buffer, and step count must have an explicit limit.
+4. **Explicit governance** — no ambient host capabilities or implicit cross-cell access.

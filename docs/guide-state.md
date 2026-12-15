@@ -1,180 +1,131 @@
 # State Guide
 
-Each cell owns a **state document**: a versioned, content-addressed `BTreeMap<String, StateValue>`.
-This guide covers the data types, how patches work, why `BTreeMap` matters for digest integrity,
-and how to verify a receipt externally.
+Each cell owns a versioned, content-addressed state document: `BTreeMap<String, StateValue>`. This guide covers value types, patch operations, optimistic concurrency, revision history, and external receipt verification.
 
 ---
 
-## StateValue
+## `StateValue`
 
-Cell state values are typed. The Rust enum maps to untagged JSON:
+`StateValue` is serialized as untagged JSON (`crates/azulejos-core/src/state.rs`):
 
-| Rust variant | JSON example | Notes |
+| Rust variant | JSON example | Deserialization notes |
 |---|---|---|
-| `Bool(bool)` | `true` / `false` | Tried before Int in deserialization |
-| `Int(i64)` | `42`, `-7` | Tried before Float |
-| `Float(f64)` | `3.14`, `1e10` | Matches any remaining JSON number |
-| `Text(String)` | `"hello"` | |
+| `Bool(bool)` | `true` / `false` | Checked before `Int` |
+| `Int(i64)` | `42`, `-7` | Checked before `Float` |
+| `Float(f64)` | `3.14`, `1e10` | Matches remaining JSON numbers |
+| `Text(String)` | `"hello"` | UTF-8 string (use base64 for raw bytes) |
 | `List(Vec<StateValue>)` | `[1, "a", true]` | Heterogeneous |
-| `Map(BTreeMap<String, StateValue>)` | `{"x": 1, "y": 2}` | Nested document |
+| `Map(BTreeMap<String, StateValue>)` | `{"x": 1, "y": 2}` | Sorted keys (`BTreeMap`) |
 
-There is **no `Null` variant**. To remove a key from state, use `PatchOp::Delete`.
-Storing a null via `Set { value: ... }` is not possible by design — nulls make digest
-verification ambiguous.
+There is **no `Null` variant**. Use `PatchOp::Delete` to remove a key.
 
 ---
 
-## BTreeMap and canonical serialization
+## Canonical serialization (`BTreeMap`)
 
-The top-level state document and all `Map` values use `BTreeMap<String, StateValue>`,
-not `HashMap`. This is required for **deterministic SHA-256 digests**:
-
-- `BTreeMap` iterates keys in sorted order.
-- Two state documents with the same key-value pairs always produce the same JSON bytes.
-- Therefore `ContentDigest::of_json(state)` is deterministic and verifiable externally.
-
-If `HashMap` were used, key order would be random across runs, making digest
-verification impossible without storing the serialized bytes themselves.
+Both `CellState.data` and `StateValue::Map` use `BTreeMap<String, StateValue>` rather than `HashMap`. Because `serde_json` emits `BTreeMap` entries in deterministic lexicographical key order with compact formatting (no whitespace), `ContentDigest::of_json(&data)` produces a reproducible SHA-256 across runs.
 
 ---
 
-## CellState document
+## `CellState` (`GET /cells/:id/state`)
 
 ```json
 {
   "cell_id": "550e8400-e29b-41d4-a716-446655440000",
   "revision": 5,
-  "data": {
-    "count": 42,
-    "last_epoch": 5,
-    "name": "alpha"
-  },
-  "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "data": { "count": 42, "name": "alpha" },
+  "digest": "...",
   "updated_at": "2026-04-09T03:00:00Z",
   "updated_by": "7f3d9a1b-..."
 }
 ```
 
-| Field | Description |
-|-------|-------------|
-| `revision` | Monotonically increasing; starts at 0, bumped on every successful commit. |
-| `data` | The current state document (`BTreeMap`). |
-| `digest` | `SHA-256(canonical_json(data))` — deterministic, verifiable. |
-| `updated_by` | The `TransitionId` that produced this revision. |
+- `revision`: starts at `0` for an empty cell; increments by `1` on every committed patch (including `initial_state` at cell creation).
+- `digest`: `SHA-256(compact_sorted_json(data))`. Empty map `{}` has digest `44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a`.
 
 ---
 
-## PatchOp — state mutations
+## `PatchOp`
 
-WASM modules never write state directly. They return a list of patch operations
-in `WasmOutput.ops`. The host applies the patch **only if** the transition succeeds.
+WASM transitions emit `StatePatch { ops: Vec<PatchOp> }` (`#[serde(tag = "op", rename_all = "snake_case")]`):
 
-### set
+| Op | JSON | Semantics |
+|---|---|---|
+| `set` | `{"op": "set", "key": "name", "value": "alice"}` | Insert or replace key with any `StateValue` |
+| `delete` | `{"op": "delete", "key": "temp"}` | Remove key (no-op if absent) |
+| `increment` | `{"op": "increment", "key": "count", "delta": 1}` | Checked `i64` addition (absent key defaults to `0`). Non-`Int` key or `i64` overflow aborts commit atomically. |
+| `append` | `{"op": "append", "key": "events", "value": "tick"}` | Append to `List` (absent key defaults to `[]`). Non-`List` key aborts commit atomically. |
 
-Insert or replace any key with any `StateValue`.
+Before committing, both `POST /cells/:id/invoke` and `POST /tick` verify `state_permissions`, `state_key_permissions`, and `PolicyRule::StateWriteGuard`. If any op is forbidden, the patch is discarded and the transition records `TransitionStatus::Failed { reason }`.
 
-```json
-{ "op": "set", "key": "name", "value": "alice" }
-{ "op": "set", "key": "scores", "value": [10, 20, 30] }
-{ "op": "set", "key": "meta",  "value": { "env": "prod" } }
-```
-
-### delete
-
-Remove a key. No error if the key is absent.
-
-```json
-{ "op": "delete", "key": "temp_flag" }
-```
-
-### increment
-
-Add a signed integer delta to an `Int` key.
-Creates the key with value `0` first if absent, then applies delta.
-
-```json
-{ "op": "increment", "key": "count", "delta": 1 }
-{ "op": "increment", "key": "errors", "delta": -1 }
-```
-
-> Returns `TransitionStatus::Failed` if the key exists but is not `Int`.
-
-### append
-
-Push a value onto a `List` key. Creates an empty list if the key is absent.
-
-```json
-{ "op": "append", "key": "events", "value": "login" }
-{ "op": "append", "key": "history", "value": { "ts": "2026-04-09", "val": 42 } }
-```
-
-> Returns `TransitionStatus::Failed` if the key exists but is not `List`.
+If a patch op fails at commit time (e.g., `increment` on a `Text` value or integer overflow), the transaction is rolled back atomically (no partial mutation) and the endpoint returns HTTP `500` on invoke or `CommitFailed: ...` in `POST /tick`.
 
 ---
 
 ## Optimistic concurrency
 
-Commits use **optimistic locking on `revision`**:
-
-1. The host loads the current state (`revision = N`).
-2. WASM runs and returns ops.
-3. The host commits the patch with `expected_revision = N`.
-4. The state store rejects the commit if the stored revision ≠ N (`409 Conflict`).
-
-This prevents lost updates in concurrent scenarios. The cell returns to `Idle`
-without committing, and the caller can retry.
+`StateStore::commit` runs inside a `BEGIN IMMEDIATE` SQLite transaction (or write lock in `InMemoryStateStore`) and verifies `stored_revision == expected_revision`. A mismatch returns `AzulejosError::RevisionConflict` (`409 Conflict` on HTTP).
 
 ---
 
-## State digests in a receipt
+## State revision history (`GET /cells/:id/state/history`)
 
-Every `Receipt` carries four digests:
+With `SqliteStateStore` (used by `control-plane` and `azulejos-mcp`), every committed patch appends a row to `state_revisions`. `GET /cells/:id/state/history` returns all `StateRevision` records in ascending `revision` order (`[]` for `InMemoryStateStore`):
 
-| Field | What it covers |
-|-------|---------------|
-| `input_digest` | SHA-256 of the raw invocation payload bytes (or tick payload) |
-| `state_before_digest` | SHA-256 of `data` before the patch was applied |
-| `state_after_digest` | SHA-256 of `data` after the patch was applied |
-| `output_digest` | SHA-256 of the emitted messages array |
+```json
+[
+  {
+    "cell_id": "550e8400-...",
+    "revision": 1,
+    "patch": { "ops": [{ "op": "increment", "key": "count", "delta": 1 }] },
+    "transition_id": "7f3d9a1b-...",
+    "digest_before": "...",
+    "digest_after": "...",
+    "created_at": "2026-04-09T03:00:00Z"
+  }
+]
+```
 
-These four digests, plus `policy_digest` and `module_id`, form a complete
-**execution fingerprint** that can be verified without trusting the server.
+After `POST /snapshots/:id/restore`, each restored cell with `revision > 0` has a single synthetic revision record capturing its restored revision and digest with an empty patch (`{"ops":[]}`).
 
 ---
 
 ## Verifying a receipt externally
 
-Given a receipt, you can independently confirm every digest:
+Receipts (`GET /transitions/:id/receipt`) are **unsigned in v0**, but every digest is independently verifiable:
 
-### 1. Verify policy_digest
+### 1. Verify `policy_digest`
 
-```bash
-# Fetch the cell's policy
-curl http://localhost:7777/cells/<cell_id> | jq .policy > policy.json
-
-# Extract the PolicySpec fields (remove id + digest)
-jq '{memory_limit_bytes,time_limit_ms,fuel_limit,mailbox_capacity,
-     allowed_channels,state_permissions,allowed_effects}' policy.json \
-  > policy_spec.json
-
-# SHA-256 of canonical JSON (keys sorted, compact)
-python3 -c "
-import json, hashlib
-spec = json.load(open('policy_spec.json'))
-# Must sort keys for canonical form
-data = json.dumps(spec, sort_keys=True, separators=(',',':')).encode()
-print(hashlib.sha256(data).hexdigest())
-"
-# Must equal receipt.policy_digest
-```
-
-### 2. Verify state_after_digest
-
-Given `state_before` (the data map before the patch) and the `ops` from the transition:
+`PolicySpec` is serialized by `serde_json` in **struct field declaration order** (with empty optional vectors `rules`, `channel_capabilities`, `state_key_permissions` omitted via `skip_serializing_if = "Vec::is_empty"`):
 
 ```python
-import json, hashlib, copy
+import json, hashlib
+
+# `policy` fetched from GET /cells/<cell_id>/policy
+spec = {
+    "memory_limit_bytes": policy["memory_limit_bytes"],
+    "time_limit_ms": policy["time_limit_ms"],
+    "fuel_limit": policy["fuel_limit"],
+    "mailbox_capacity": policy["mailbox_capacity"],
+    "allowed_channels": policy["allowed_channels"],
+    "state_permissions": policy["state_permissions"],
+    "allowed_effects": policy["allowed_effects"],
+}
+for opt in ("rules", "channel_capabilities", "state_key_permissions"):
+    if policy.get(opt):
+        spec[opt] = policy[opt]
+
+# Preserve struct field declaration order (do NOT sort_keys=True for PolicySpec!)
+canonical = json.dumps(spec, separators=(",", ":")).encode()
+assert hashlib.sha256(canonical).hexdigest() == receipt["policy_digest"]
+```
+
+### 2. Verify `state_after_digest`
+
+Because `CellState.data` and nested `StateValue::Map` use `BTreeMap`, keys are sorted lexicographically:
+
+```python
+import copy, json, hashlib
 
 def apply_patch(data, ops):
     state = copy.deepcopy(data)
@@ -189,56 +140,24 @@ def apply_patch(data, ops):
             state.setdefault(op["key"], []).append(op["value"])
     return state
 
-state_before = { "count": 41 }        # loaded from audit or /transitions/:id
-ops = [{"op": "increment", "key": "count", "delta": 1}]
-
 state_after = apply_patch(state_before, ops)
-# {"count": 42}
-
-# Canonical JSON: BTreeMap order = sort_keys, compact
 digest = hashlib.sha256(
-    json.dumps(state_after, sort_keys=True, separators=(',',':')).encode()
+    json.dumps(state_after, sort_keys=True, separators=(",", ":")).encode()
 ).hexdigest()
-
-print(digest)  # must equal receipt.state_after_digest
+assert digest == receipt["state_after_digest"]
 ```
 
-### 3. Verify input_digest
+You can obtain each committed `patch`, `digest_before`, and `digest_after` from `GET /cells/:id/state/history`.
 
-For a direct invocation with a raw payload `bytes`:
+### 3. Verify `input_digest`
 
-```python
-digest = hashlib.sha256(payload_bytes).hexdigest()
-# must equal receipt.input_digest
-```
-
-For a tick, the input is `{"epoch": N}` — serialize as compact JSON then hash.
-
----
-
-## State revision history
-
-Each successful commit appends a `StateRevision` record:
-
-```json
-{
-  "cell_id": "550e8400-...",
-  "revision": 5,
-  "patch": { "ops": [{ "op": "increment", "key": "count", "delta": 1 }] },
-  "transition_id": "7f3d9a1b-...",
-  "digest_before": "...",
-  "digest_after": "...",
-  "created_at": "2026-04-09T03:00:00Z"
-}
-```
-
-Future: `GET /cells/:id/state/history` will expose this as a paginated list.
-For now, individual transitions are queryable via `GET /transitions/:id`.
+- Direct invocation (`POST /cells/:id/invoke`): `SHA-256(raw_payload_bytes)` (empty bytes → `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`).
+- Tick (`POST /tick`): `SHA-256('{"epoch":N}')`.
 
 ---
 
 ## See also
 
-- [guide-cells.md](./guide-cells.md) — Policy, CreateCellRequest, invoke flow
-- [guide-wasm-modules.md](./guide-wasm-modules.md) — How WASM modules produce PatchOps
-- [api-reference.md](./api-reference.md) — Full receipt and transition schemas
+- [guide-cells.md](./guide-cells.md) — Policy permissions and lifecycle
+- [guide-wasm-modules.md](./guide-wasm-modules.md) — How WASM modules emit `PatchOp`s
+- [api-reference.md](./api-reference.md) — Complete endpoint schemas

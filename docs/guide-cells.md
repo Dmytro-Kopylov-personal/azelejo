@@ -1,41 +1,55 @@
 # Cells Guide
 
-A **cell** is the atomic unit of computation in Azulejos. Each cell wraps a WASM module,
-holds a mutable state document, is governed by an immutable policy, and plays a declared
-role in the graph topology.
+A **cell** is the atomic unit of computation in Azulejos. Each cell binds a content-addressed WASM module (`ModuleId`), a versioned local state document (`CellState`), a `Policy`, a `NodeRole`, and a `CellStatus`.
 
 ---
 
 ## Cell lifecycle
 
-```
-            create_cell
-                │
-                ▼
-            [ Idle ] ◄──────────────────────────┐
-                │                               │
-        invoke or tick                          │ commit ok / limit exceeded
-                │                               │
-                ▼                               │
-           [ Running ]──────────────────────────┘
-                │
-                ├── status: Ok        → commit state patch, reset to Idle
-                ├── status: LimitExceeded → discard patch, reset to Idle
-                ├── status: Panicked  → discard patch, mark Failed
-                └── status: Failed    → discard patch, mark Failed
+```text
+          POST /cells
+               │
+               ▼
+          [ Idle ] ◄──────────────────────────────────┐
+            │   ▲                                     │
+            │   │ POST /cells/:id/restart             │ transition finishes
+            │   │ (from Suspended or Failed)          │ (Ok, Failed, Panicked,
+            │   │                                     │  or LimitExceeded)
+   invoke   │   │                                     │
+   or tick  ▼   │                                     │
+        [ Running ] ──────────────────────────────────┘
+            │
+            ├── POST /cells/:id/suspend  ──► [ Suspended ]
+            │   (or DependsOn lifecycle_coupled failure / CellSuspend scenario)
+            │
+            └── POST /cells/:id/terminate ─► [ Terminated ]  (terminal, irreversible)
 ```
 
-Only `Idle` cells participate in a tick. `Running`, `Suspended`, `Failed`, and
-`Terminated` cells are skipped and appear in the tick response with `skipped: true`.
+- On `POST /cells/:id/invoke` and `POST /tick`, a cell is atomically claimed `Idle → Running` via `CellRegistry::try_claim_running` (preventing concurrent transitions on the same cell) and reset back to `Idle` once the transition and state commit finish (even if the transition returned `Failed`, `Panicked`, or `LimitExceeded`).
+- Only `Idle` cells participate in `POST /tick`; `Running`, `Suspended`, `Failed`, and `Terminated` cells are skipped (`skipped: true`).
+- `Terminated` is terminal: `restart` and `suspend` return `409 Conflict`, `POST /messages` targeting it returns `409 Conflict`, and `terminate` itself is idempotent (`200 OK`).
 
 ---
 
-## CreateCellRequest
+## `CreateCellRequest`
 
 ```json
 {
   "module_id": "<sha256-hex>",
-  "policy": { … },
+  "policy": {
+    "id": "",
+    "memory_limit_bytes": 67108864,
+    "time_limit_ms": 5000,
+    "fuel_limit": 1000000000,
+    "mailbox_capacity": 256,
+    "allowed_channels": [],
+    "state_permissions": "ReadWrite",
+    "allowed_effects": [],
+    "rules": [],
+    "channel_capabilities": [],
+    "state_key_permissions": [],
+    "digest": ""
+  },
   "role": "Worker",
   "initial_state": {
     "count": 0,
@@ -45,177 +59,99 @@ Only `Idle` cells participate in a tick. `Running`, `Suspended`, `Failed`, and
 ```
 
 | Field | Type | Required | Notes |
-|-------|------|----------|-------|
-| `module_id` | string | ✅ | SHA-256 of WASM bytes; must be uploaded first via `POST /modules` |
-| `policy` | Policy | ✅ | Immutable for cell's lifetime; digest must be valid (see below) |
-| `role` | NodeRole | ✅ | `Worker`, `Supervisor`, `Gateway`, `Sensor`, or `Actuator` |
-| `initial_state` | `{ [key]: StateValue } \| null` | ✗ | Applied as `set` ops at revision 0 |
-
-If `initial_state` is provided, the state store commits revision 1 immediately —
-before the first tick or invoke.
+|---|---|---|---|
+| `module_id` | string | Yes | SHA-256 hex of uploaded WASM bytes (`POST /modules` first) |
+| `policy` | `Policy` | Yes | Server recomputes `id` and `digest` canonically from `PolicySpec` |
+| `role` | `NodeRole` | Yes | `Worker`, `Supervisor`, `Gateway`, `Sensor`, or `Actuator` |
+| `initial_state` | `BTreeMap<String, StateValue> \| null` | No | Applied as `set` ops, committing revision 1 immediately |
 
 ---
 
-## NodeRole
+## `NodeRole` enforcement
 
-The role declares a cell's **intent** in the graph topology.
-The runtime does not mechanically enforce roles today, but they convey important
-semantic constraints and are used by supervisory edge logic.
+Roles are mechanically enforced by the control plane:
 
-| Role | Intent | Typical edge types |
-|------|--------|-------------------|
-| `Worker` | General computation | `MessageChannel` in/out |
-| `Supervisor` | Manages lifecycle of other cells | `Supervisory` (can restart, terminate) |
-| `Gateway` | Receives inbound events/invocations | `MessageChannel` out only |
-| `Sensor` | Read-only observer; emits data, never receives commands | `MessageChannel` out only |
-| `Actuator` | Write-only effector; receives commands, never emits data | `MessageChannel` in only |
+| Role | Default policy helper | Mechanical enforcement in v0 |
+|---|---|---|
+| `Worker` | `Policy::default_worker()` | General computation; can send and receive |
+| `Supervisor` | `Policy::default_supervisor()` (`Read` state, 32 MiB, 2 s) | Authorized to call `POST /cells/:id/action` (`inspect`, `restart`, `terminate`) over active `Supervisory` edges |
+| `Gateway` | `Policy::default_gateway()` (mailbox 1024) | High-capacity mailbox default for inbound fan-out |
+| `Sensor` | `Policy::default_sensor()` (mailbox 0, 32 MiB, 2 s) | **Cannot receive messages:** `POST /messages` to a `Sensor` returns `403 Forbidden`; emitted tick messages targeting a `Sensor` are dropped (`RouteRejected`) |
+| `Actuator` | `Policy::default_actuator()` (mailbox 512) | **Cannot send messages:** `POST /messages` from an `Actuator` returns `403 Forbidden`; emitted tick messages from an `Actuator` are dropped (`PolicyDenied`) |
 
-```json
-{ "role": "Worker" }
-{ "role": "Gateway" }
-```
+Use `Policy::default_for_role(&role)` in Rust to obtain the canonical default for any `NodeRole`.
 
 ---
 
-## Policy
+## `Policy` & `PolicySpec`
 
-Policy is the **immutable contract** governing a cell's resource use and permissions.
-It is content-addressed: the `digest` field is the SHA-256 of the constraint fields.
+A cell's policy is content-addressed (`digest = SHA-256(JSON(PolicySpec))`). Policies can be inspected via `GET /cells/:id/policy` and replaced via `PUT /cells/:id/policy` (accepting a `PolicySpec`); historical receipts retain the `policy_digest` active when they ran.
 
-```json
-{
-  "id": "a3f8c2d1...",
-  "memory_limit_bytes": 67108864,
-  "time_limit_ms": 5000,
-  "fuel_limit": 1000000000,
-  "mailbox_capacity": 256,
-  "allowed_channels": ["ping", "pong"],
-  "state_permissions": "ReadWrite",
-  "allowed_effects": [],
-  "digest": "a3f8c2d1..."
-}
-```
+### Constraint fields (`PolicySpec`)
 
-### Field reference
+| Field | Worker default | Description |
+|---|---|---|
+| `memory_limit_bytes` | `67_108_864` (64 MiB) | Max linear memory budget across memories (`ResourceLimiter`) |
+| `time_limit_ms` | `5_000` | Wall-clock execution limit via Wasmtime epoch interruption |
+| `fuel_limit` | `1_000_000_000` | Wasmtime instruction budget (`OutOfFuel` trap → `LimitExceeded { Fuel }`) |
+| `mailbox_capacity` | `256` | Max queued inbound messages (`429` on `POST /messages`; `DropReason::MailboxFull` on tick) |
+| `allowed_channels` | `[]` | **Empty = permissive default** (all graph-connected channels allowed). Non-empty = explicit allowlist. |
+| `state_permissions` | `ReadWrite` | Global state permission (`None`, `Read`, `ReadWrite`). Enforced on both `POST /tick` and `POST /cells/:id/invoke`. |
+| `allowed_effects` | `[]` | Declared effect kinds (`Log`, `Metric`, `ExternalHttp`) |
+| `rules` | `[]` | Optional `PolicyRule[]`: `channel_rate_limit`, `state_write_guard`, `channel_allow`, `channel_deny` |
+| `channel_capabilities` | `[]` | Optional per-channel `{ channel_id, can_send, can_receive }` overrides (highest precedence for listed channels) |
+| `state_key_permissions` | `[]` | Optional per-key `{ key, permission }` overrides (evaluated before `state_permissions`) |
 
-| Field | Default | Description |
-|-------|---------|-------------|
-| `memory_limit_bytes` | 67,108,864 (64 MiB) | Maximum linear memory growth. `memory.grow` returning -1 when exceeded. |
-| `time_limit_ms` | 5,000 | Wall-clock timeout. Transition cancelled → `LimitExceeded { Time }`. |
-| `fuel_limit` | 1,000,000,000 | wasmtime instruction budget. Trap → `LimitExceeded { Fuel }`. |
-| `mailbox_capacity` | 256 | Max queued inbound messages. Senders get an error when full. |
-| `allowed_channels` | `[]` | Named channels this cell may send/receive on. Empty = no messaging permitted. |
-| `state_permissions` | `ReadWrite` | `None`, `Read`, or `ReadWrite`. Read-only cells cannot commit state patches. |
-| `allowed_effects` | `[]` | Future: declared side-effect kinds (`Log`, `Metric`, `ExternalHttp`). |
+### Channel permission precedence (`crates/policy/src/engine.rs`)
 
-### Policy::default_worker() (Rust)
+1. Matching entry in `channel_capabilities` (`can_send` / `can_receive`) — wins if present
+2. `PolicyRule::ChannelDeny { channel }` — explicit deny
+3. `PolicyRule::ChannelAllow { channel }` — explicit allow
+4. `allowed_channels` — empty allows all; non-empty requires membership
 
-The simplest way to build a valid policy in Rust:
+### Custom policy in Rust
 
 ```rust
-use azulejos_core::policy::Policy;
-
-let policy = Policy::default_worker()?;
-// memory: 64 MiB, time: 5 s, fuel: 1B, mailbox: 256
-// channels: [], permissions: ReadWrite, effects: []
-```
-
-### Custom policy
-
-```rust
-use azulejos_core::policy::{Policy, PolicySpec, StatePermissions};
 use azulejos_core::ids::ChannelId;
+use azulejos_core::policy::{Policy, PolicyRule, PolicySpec, StatePermissions};
 
 let policy = Policy::new(PolicySpec {
-    memory_limit_bytes: 16 * 1024 * 1024, // 16 MiB
+    memory_limit_bytes: 16 * 1024 * 1024,
     time_limit_ms: 1_000,
     fuel_limit: 100_000_000,
     mailbox_capacity: 64,
     allowed_channels: vec![ChannelId("events".into())],
     state_permissions: StatePermissions::ReadWrite,
     allowed_effects: vec![],
+    rules: vec![PolicyRule::StateWriteGuard {
+        key: "count".into(),
+        max_value: 100,
+    }],
+    channel_capabilities: vec![],
+    state_key_permissions: vec![],
 })?;
 ```
 
-### Verifying a policy digest
-
-The `digest` is `SHA-256(canonical_json(PolicySpec))` where `PolicySpec`
-contains exactly the constraint fields (no `id`, no `digest`).
-
-```rust
-let spec = policy.spec();  // strips id + digest
-let recomputed = ContentDigest::of_json(&spec)?;
-assert_eq!(policy.digest, recomputed);
-```
-
-An external verifier can do the same from the receipt's `policy_digest` field —
-see [guide-state.md](./guide-state.md#verifying-a-receipt).
-
 ---
 
-## Invoking a cell directly
+## Direct invocation vs tick
 
-`POST /cells/:id/invoke` executes the cell's WASM module immediately,
-outside of a tick cycle.
-
-```bash
-# No payload
-curl -s -X POST http://localhost:7777/cells/550e8400-.../invoke
-
-# With base64-encoded payload
-curl -s -X POST http://localhost:7777/cells/550e8400-.../invoke \
-  -H "Content-Type: application/json" \
-  -d '{"payload": "SGVsbG8gY2VsbA=="}'
-```
-
-Response:
-
-```json
-{
-  "transition": {
-    "transition_id": "7f3d9a1b-...",
-    "cell_id": "550e8400-...",
-    "module_id": "a3f8c2d1...",
-    "status": "Ok",
-    "state_patch": { "ops": [{ "op": "increment", "key": "count", "delta": 1 }] },
-    "emitted": [],
-    "logs": [{ "level": "Info", "message": "counted", … }],
-    "duration_ns": 183000
-  },
-  "receipt": {
-    "transition_id": "7f3d9a1b-...",
-    "state_before_digest": "...",
-    "state_after_digest": "...",
-    "status": "Ok",
-    …
-  }
-}
-```
-
-`invoke` vs `tick`:
-
-| | `POST /cells/:id/invoke` | `POST /tick` |
+| Property | `POST /cells/:id/invoke` | `POST /tick` |
 |---|---|---|
-| Triggers | One cell | All Idle cells |
-| Sets `tick_epoch` in WasmInput | ✗ | ✅ |
-| Execution order | Immediate | Topological (sources first) |
-| Advances global epoch | ✗ | ✅ |
+| Scope | Single cell | All `Idle` cells in canonical topological order |
+| Sets `WasmInput.payload` | Base64 request payload (if non-empty) | `null` |
+| Sets `WasmInput.tick_epoch` | Omitted | Current epoch (`1`-based) |
+| Drains mailbox into `WasmInput.messages` | No | Yes |
+| Routes `WasmOutput.messages` | No (recorded in `output_digest` only) | Yes (validated against graph, roles, policy, rate limits, scenarios) |
+| Enforces state write permissions & `StateWriteGuard` | Yes | Yes |
+| Advances global epoch | No | Yes |
 | Returns | `{ transition, receipt }` | `{ epoch, results[] }` |
-
----
-
-## Execution guarantees
-
-- **Isolation:** Each transition gets a fresh WASM instance. No shared mutable globals.
-- **Atomicity:** State patch commits before the cell returns to Idle. Concurrent invokes are rejected with `409 Conflict`.
-- **No partial commits:** A `LimitExceeded` or `Panicked` transition discards the patch entirely.
-- **Audit trail:** Every executed transition (success or failure) is recorded via `GET /transitions/:id`.
 
 ---
 
 ## See also
 
-- [guide-wasm-modules.md](./guide-wasm-modules.md) — Writing the WASM module the cell runs
-- [guide-topologies.md](./guide-topologies.md) — Connecting cells with edges
-- [guide-state.md](./guide-state.md) — State document structure and patch semantics
-- [api-reference.md](./api-reference.md) — Full endpoint reference
+- [guide-wasm-modules.md](./guide-wasm-modules.md) — WASM ABI and limits
+- [guide-topologies.md](./guide-topologies.md) — Edges, roles, and route validation
+- [guide-state.md](./guide-state.md) — State documents, patches, and receipt verification
+- [api-reference.md](./api-reference.md) — Complete HTTP endpoint reference

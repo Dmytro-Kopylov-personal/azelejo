@@ -1,18 +1,26 @@
 # Module Determinism Contract
 
-**Prerequisite for replay** — see roadmap §4.1 and §5.2.
-
 ---
 
 ## What determinism means in Azulejos
 
-A module is **deterministic** if, given identical inputs, it always produces identical outputs:
+A module is **deterministic** if, given identical inputs, it always produces identical state patches and emitted messages:
 
-```
-f(state, messages, tick_payload) → (state_patch, emitted_messages)
+```text
+f(state, messages, invocation_or_tick) -> (state_patch, emitted_messages, logs)
 ```
 
-Concretely: two replays of the same snapshot must produce matching `state_after_digest` values and identical emitted message payloads. They will **not** produce identical audit metadata — `TransitionId`, `TraceId`, `MessageId`, and `triggered_at` timestamps are generated fresh on every execution by design. Only **state** and **message content** are expected to match.
+Two replays of the same snapshot produce matching cell `state` digests (`CellState.digest`) and identical emitted message payloads. Audit metadata (`TransitionId`, `TraceId`, `MessageId`, and timestamps) is generated fresh per execution by design.
+
+---
+
+## Runtime enforcement (as built)
+
+1. **Upload-time rejection (`POST /modules`):** `runtime::determinism::validate_wasm_replay_contract` compiles the module and rejects any WASI import (`wasi_*`) as well as any other host import with `400 Bad Request`.
+2. **Execution-time rejection (`WasmtimeEngine`):** `ensure_deterministic_module` enforces zero host imports before instantiation.
+3. **NaN canonicalization:** Wasmtime is configured with `cranelift_nan_canonicalization(true)` to eliminate cross-architecture NaN payload divergence.
+4. **Canonical state digests:** Cell state documents use `BTreeMap<String, StateValue>` (sorted keys) so identical state maps always hash to the same SHA-256.
+5. **Canonical tick ordering:** `SqlitePetgraphStore::topological_order` uses Kahn's algorithm with a `BTreeSet` tie-broken by `CellId` UUID, guaranteeing identical execution order across restarts and snapshot restores.
 
 ---
 
@@ -20,94 +28,60 @@ Concretely: two replays of the same snapshot must produce matching `state_after_
 
 ### A compliant module MUST
 
-- Be a pure function of its `WasmInput` (`state` + `payload`). All output must derive solely from these inputs.
-- Produce deterministic JSON output (same `ops`, same `logs`) for identical inputs.
-- Iterate over its own internal state in a stable order (use sorted structures, not hash maps with random iteration).
+- Derive all outputs solely from `WasmInput` (`state`, `payload`, `tick_epoch`, `messages`).
+- Produce deterministic JSON output (`ops`, `logs`, `messages`) for identical inputs.
+- Use deterministic internal iteration orders (e.g., `BTreeMap` rather than randomized hash maps).
 
 ### A compliant module MUST NOT
 
-- Call host functions for **wall-clock time**. No `clock_time_get` or equivalent.
-- Use **randomness**. No `random_get` or equivalent host calls.
-- Make **network calls** or access any external system.
-- Read from the **filesystem** or any shared external state.
-- Rely on **execution order between cells** beyond the topological constraints the graph provides. If two cells can receive a message in either order, the module must not assume which arrives first.
-- Use **floating-point values as state keys** or in comparisons that require exact equality across platforms.
+- Import WASI or any host functions (wall clock, randomness, filesystem, network).
+- Depend on ambient global state across transitions (each transition runs in a fresh WASM instance).
+- Rely on unsequenced message order when multiple upstream cells can send in the same tick.
 
 ---
 
-## The replay guarantee
+## Replay semantics (`POST /replay`)
 
-When you call `POST /replay` with a snapshot ID, the runtime:
+When you call `POST /replay` with `{ "snapshot_id": "...", "steps": N }`:
 
-1. **Restores epoch** — `epoch` is set to `snapshot.epoch` exactly.
-2. **Restores all cell states** — every cell's state document and revision are loaded from the snapshot.
-3. **Restores all mailboxes** — pending messages are restored exactly, including order.
-4. **Restores graph topology** — nodes, roles, and edges are restored exactly.
-5. **Generates new IDs and timestamps** — `TransitionId`, `TraceId`, `MessageId`, and `triggered_at` are freshly generated. These will differ from the original execution.
-6. **Does not write audit log entries** — replay runs are not appended to the live audit trail.
-
-If your modules satisfy the contract above, `state_after_digest` for each transition will match the original run's digest exactly.
-
----
-
-## Non-determinism sources to avoid
-
-| Source | Why it breaks replay |
-|---|---|
-| `clock_time_get` in WASM | State derived from wall time will differ on replay |
-| `random_get` in WASM | Random values will differ on replay |
-| Network calls | External state is not captured in the snapshot |
-| `HashMap` iteration in module code | Iteration order is not guaranteed to be stable |
-| Ambiguous message arrival order | If graph topology allows two orderings, replay may take either |
-| Float keys or float equality checks | Floating-point behaviour can vary across WASM runtimes |
+1. Acquires `tick_lock` exclusively (`423 Locked` if a tick or replay is already running).
+2. Restores `epoch`, all cells, all cell states, graph nodes/edges, and mailboxes verbatim from the snapshot.
+3. Executes `N` ticks (`1..=100`) with `record_audit = false` (replay does **not** append entries to the live audit log or receipts table).
+4. Fresh `TransitionId`, `TraceId`, `MessageId`, and timestamps are generated for the replayed execution.
 
 ---
 
 ## Verifying determinism
 
-Compare `state_after_digest` across two replays of the same snapshot. Digests are available in audit receipts at `GET /transitions/:id/receipt`.
-
-**Example workflow:**
+Because `POST /replay` does not write to the audit log (`record_audit = false`), verify determinism by comparing each cell's `GET /cells/:id/state` digest after two independent replays of the same snapshot:
 
 ```bash
-# 1. Take a snapshot at the current epoch
-SNAP=$(curl -s -X POST http://localhost:3000/snapshots | jq -r '.id')
+BASE_URL=http://127.0.0.1:3000
+AUTH="Authorization: Bearer $AZULEJOS_AUTH_TOKEN"
 
-# 2. First replay — 1 tick from the snapshot
-R1=$(curl -s -X POST http://localhost:3000/replay \
-  -H 'Content-Type: application/json' \
+# 1. Capture a snapshot at the current epoch
+SNAP=$(curl -s -X POST "$BASE_URL/snapshots" -H "$AUTH" | jq -r '.id')
+
+# 2. First replay (1 tick from snapshot)
+R1=$(curl -s -X POST "$BASE_URL/replay" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d "{\"snapshot_id\": \"$SNAP\", \"steps\": 1}")
+CELL=$(echo "$R1" | jq -r '.tick_results[0].results[0].cell_id')
+D1=$(curl -s "$BASE_URL/cells/$CELL/state" | jq -r '.digest')
 
-TXN1=$(echo $R1 | jq -r '.tick_results[0].transitions[0].transition_id')
+# 3. Second replay from the exact same snapshot
+curl -s -X POST "$BASE_URL/replay" \
+  -H "$AUTH" -H "Content-Type: application/json" \
+  -d "{\"snapshot_id\": \"$SNAP\", \"steps\": 1}" > /dev/null
+D2=$(curl -s "$BASE_URL/cells/$CELL/state" | jq -r '.digest')
 
-# 3. Second replay — same snapshot again
-R2=$(curl -s -X POST http://localhost:3000/replay \
-  -H 'Content-Type: application/json' \
-  -d "{\"snapshot_id\": \"$SNAP\", \"steps\": 1}")
-
-TXN2=$(echo $R2 | jq -r '.tick_results[0].transitions[0].transition_id')
-
-# 4. Compare state_after_digest from both receipts
-D1=$(curl -s http://localhost:3000/transitions/$TXN1/receipt | jq -r '.state_after_digest')
-D2=$(curl -s http://localhost:3000/transitions/$TXN2/receipt | jq -r '.state_after_digest')
-
-[ "$D1" = "$D2" ] && echo "DETERMINISTIC" || echo "NON-DETERMINISTIC: $D1 != $D2"
+[ "$D1" = "$D2" ] && echo "DETERMINISTIC ($D1)" || echo "NON-DETERMINISTIC: $D1 != $D2"
 ```
-
-Matching digests confirm the module respects the contract. A mismatch means the module is reading time, randomness, or external state.
 
 ---
 
-## Runtime enforcement
-
-On `POST /modules`, the control plane validates WASM bytes and rejects modules
-that import WASI host modules (`wasi_*`), which blocks clock/random/I/O
-surfaces that break replay guarantees.
-
-At execution time, the runtime also rejects modules with any host imports.
-
 ## Known limitations
 
-- **No WIT/component model yet.** The host ABI is conventional (`memory`, `alloc`, `run`); there is no generated interface that proves a module only imports those capabilities.
-- **Replay IDs differ by design.** Audit log entries created during replay carry new `TransitionId` and `TraceId` values. This is intentional — replayed history is distinct from original history in the audit trail.
-- **Single-node only.** The snapshot and replay system captures the full runtime state of one node. Multi-node federation (roadmap Phase IV) will require a rethink of snapshot semantics.
+- **No WIT/Component Model yet:** the ABI is conventional (`memory`, `alloc`, `run` over JSON).
+- **Single-node only:** snapshots and replay operate on a single control-plane instance.
+- **Snapshots do not capture failure scenarios or audit history:** if you register active `/scenarios` between two replays, the second replay will see those scenarios unless you clear them or use `POST /diff-run`.

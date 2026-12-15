@@ -1,82 +1,64 @@
 # Quickstart — Build and Run Your First Cell
 
-This guide walks you from zero to a running cell in about 5 minutes.
-You will compile a minimal WASM module, register it, create a cell, trigger a tick,
-and read back the execution receipt — all using `curl` against the running HTTP API.
+This guide walks from zero to a running cell in about 5 minutes: compile a minimal WASM module, upload it, create a cell, run a tick, and inspect the execution receipt using `curl`.
 
 ---
 
 ## Prerequisites
 
-- Rust toolchain (`rustup default stable`)
-- `wat2wasm` from the [WebAssembly Binary Toolkit](https://github.com/WebAssembly/wabt)
-  (or use the Rust `wat` crate — see [WASM Modules guide](./guide-wasm-modules.md))
-- The control-plane running locally (see below)
+- Rust **1.95+** (see [`rust-toolchain.toml`](../rust-toolchain.toml))
+- `wat2wasm` from the [WebAssembly Binary Toolkit](https://github.com/WebAssembly/wabt) — or skip straight to `cargo run -p standalone-cell`, which compiles inline WAT in-process using the `wat` crate
 
 ---
 
 ## 1. Start the control-plane
 
-The easiest way is via the `viz-3d` example, which embeds the full control-plane:
-
-```bash
-cargo run -p viz-3d
-# Server ready → http://localhost:7777
-```
-
-Or start a bare control-plane (no UI) if you have one wired up:
+### Option A — Bare control-plane server (`azulejos`)
 
 ```bash
 export AZULEJOS_AUTH_TOKEN=dev-local-token
 cargo run -p control-plane
-# Listens on http://localhost:3000 by default
+# Listening on http://127.0.0.1:3000 (SQLite DB: ./azulejos.db)
 ```
 
-All `curl` examples below use `http://localhost:7777`. Adjust the port as needed.
-If you run `control-plane` directly (not `viz-3d`), add:
+Set convenience variables in a second terminal:
 
 ```bash
-AUTH_HEADER="Authorization: Bearer $AZULEJOS_AUTH_TOKEN"
+export BASE_URL=http://127.0.0.1:3000
+export AUTH_HEADER="Authorization: Bearer dev-local-token"
 ```
 
-and include `-H "$AUTH_HEADER"` on state-changing requests.
+### Option B — Embedded 3D visualizer (`viz-3d`, unauthenticated local demo)
+
+```bash
+cargo run -p viz-3d
+# Server ready -> http://localhost:7777
+```
+
+With Option B, use `BASE_URL=http://localhost:7777` and omit `-H "$AUTH_HEADER"`.
 
 ---
 
 ## 2. Write a minimal WASM module (WAT)
 
-Create a file `counter.wat`:
+You can use the repository's [`cell-modules/counter.wat`](../cell-modules/counter.wat), or create a file `counter.wat`:
 
 ```wat
-;; A counter cell: on every tick, increments state["count"] by 1.
-;; Emits a log message so you can see it in the tick response.
-
 (module
-  ;; ── Output (written at compile time into the data section) ──────────────
-  ;; The module always returns the same JSON — a real module would
-  ;; read state from the input pointer and compute dynamically.
-  ;; See guide-wasm-modules.md for the full dynamic pattern.
-
   (memory (export "memory") 2)
 
-  ;; Static output payload — place it at address 0 in the data section.
+  ;; Static WasmOutput JSON at address 0 — 71 bytes exact.
   (data (i32.const 0)
     "{\"ops\":[{\"op\":\"increment\",\"key\":\"count\",\"delta\":1}],\"logs\":[\"counted\"]}"
   )
 
-  ;; alloc: the host calls this to request a write buffer.
-  ;; For a static module we can ignore the size and return a scratch area
-  ;; at page 1 (offset 65536) — the host writes the input there.
+  ;; Return page-1 start (65536) as scratch buffer for host-written WasmInput.
   (func (export "alloc") (param $size i32) (result i32)
     i32.const 65536
   )
 
-  ;; run: called with (input_ptr, input_len).
-  ;; Returns packed i64: high 32 bits = output pointer, low 32 bits = output length.
-  ;; Our output is at address 0; its length is 71 bytes.
+  ;; Packed i64 return: (out_ptr << 32) | out_len = (0 << 32) | 71 = 71.
   (func (export "run") (param $ptr i32) (param $len i32) (result i64)
-    ;; high 32: ptr=0, low 32: len=71
-    ;; packed = (0 << 32) | 71 = 71
     i64.const 71
   )
 )
@@ -93,66 +75,56 @@ wat2wasm counter.wat -o counter.wasm
 ## 3. Upload the module
 
 ```bash
-curl -s -X POST http://localhost:7777/modules \
-  --data-binary @counter.wasm \
-  -H "Content-Type: application/wasm"
+MODULE_ID=$(curl -s -X POST "$BASE_URL/modules" \
+  -H "$AUTH_HEADER" \
+  -H "Content-Type: application/wasm" \
+  --data-binary @counter.wasm | jq -r '.module_id')
+echo "MODULE_ID=$MODULE_ID"
 ```
 
-Response:
-
-```json
-{ "module_id": "a3f8c2d1..." }
-```
-
-The `module_id` is the SHA-256 of your WASM bytes — content-addressed, so identical
-modules always produce the same ID.
+`module_id` is `SHA-256(wasm_bytes)`. Upload validation rejects modules that import WASI or any other host functions.
 
 ---
 
 ## 4. Create a cell
 
 ```bash
-curl -s -X POST http://localhost:7777/cells \
+CELL_ID=$(curl -s -X POST "$BASE_URL/cells" \
+  -H "$AUTH_HEADER" \
   -H "Content-Type: application/json" \
-  -d '{
-    "module_id": "a3f8c2d1...",
-    "policy": {
-      "id": "...",
-      "memory_limit_bytes": 67108864,
-      "time_limit_ms": 5000,
-      "fuel_limit": 1000000000,
-      "mailbox_capacity": 256,
-      "allowed_channels": [],
-      "state_permissions": "ReadWrite",
-      "allowed_effects": [],
-      "digest": "..."
+  -d "{
+    \"module_id\": \"$MODULE_ID\",
+    \"policy\": {
+      \"id\": \"\",
+      \"memory_limit_bytes\": 67108864,
+      \"time_limit_ms\": 5000,
+      \"fuel_limit\": 1000000000,
+      \"mailbox_capacity\": 256,
+      \"allowed_channels\": [],
+      \"state_permissions\": \"ReadWrite\",
+      \"allowed_effects\": [],
+      \"digest\": \"\"
     },
-    "role": "Worker",
-    "initial_state": null
-  }'
+    \"role\": \"Worker\",
+    \"initial_state\": null
+  }" | jq -r '.cell_id')
+echo "CELL_ID=$CELL_ID"
 ```
 
-> **Tip:** Instead of constructing the policy JSON by hand, use `Policy::default_worker()`
-> in Rust and serialize it. The policy fields must match exactly because the `digest`
-> field is SHA-256 of the constraint fields — see [guide-cells.md](./guide-cells.md).
-
-Response:
-
-```json
-{ "cell_id": "550e8400-e29b-41d4-a716-446655440000" }
-```
+The server recomputes `policy.id` and `policy.digest` canonically from the policy constraint fields (`PolicySpec`). In Rust code, you can construct role defaults directly with `Policy::default_worker()?` or `Policy::default_for_role(&role)?`.
 
 ---
 
 ## 5. Trigger a tick
 
-A tick executes all Idle cells in topological order, advancing the global epoch:
+A tick advances the global epoch and executes all `Idle` cells in canonical topological order:
 
 ```bash
-curl -s -X POST http://localhost:7777/tick
+TICK=$(curl -s -X POST "$BASE_URL/tick" -H "$AUTH_HEADER")
+echo "$TICK" | jq .
 ```
 
-Response:
+Example response:
 
 ```json
 {
@@ -168,14 +140,21 @@ Response:
 }
 ```
 
-The cell ran, incremented its `count` state key, and produced a transition receipt.
+Check the updated cell state:
+
+```bash
+curl -s "$BASE_URL/cells/$CELL_ID/state" | jq .
+```
+
+`data.count` is now `1` at `revision: 1`.
 
 ---
 
 ## 6. Inspect the receipt
 
 ```bash
-curl -s http://localhost:7777/transitions/7f3d9a1b-.../receipt
+TXN_ID=$(echo "$TICK" | jq -r '.results[0].transition_id')
+curl -s "$BASE_URL/transitions/$TXN_ID/receipt" | jq .
 ```
 
 ```json
@@ -185,30 +164,28 @@ curl -s http://localhost:7777/transitions/7f3d9a1b-.../receipt
   "module_id": "a3f8c2d1...",
   "policy_digest": "...",
   "input_digest": "...",
-  "state_before_digest": "...",
+  "state_before_digest": "44136fa355b3678a...",
   "state_after_digest": "...",
-  "output_digest": "...",
+  "output_digest": "4f53cda18c2baa0c...",
   "status": "Ok",
   "message_outcomes": [],
   "timestamp": "2026-04-09T03:00:00Z"
 }
 ```
 
-Every digest is a SHA-256. You can verify `state_after_digest` independently by:
-1. Re-applying the patch (`increment count by 1`) to the pre-state
-2. Serialising the result as canonical JSON (BTreeMap order)
-3. Computing SHA-256
+Receipts are unsigned in v0; every digest is a SHA-256 that can be verified independently (see [guide-state.md](./guide-state.md)).
 
-See [guide-state.md](./guide-state.md) for the full verification walkthrough.
+You can also open `$BASE_URL/recorder` in a browser to inspect the graph, state revisions, and tick history visually.
 
 ---
 
 ## Next steps
 
 | Guide | What you will learn |
-|-------|---------------------|
-| [guide-wasm-modules.md](./guide-wasm-modules.md) | Full ABI, dynamic state reads, Rust target |
-| [guide-cells.md](./guide-cells.md) | NodeRole, Policy design, invoke vs tick |
-| [guide-topologies.md](./guide-topologies.md) | Wiring cells with edges, topology patterns |
-| [guide-state.md](./guide-state.md) | StateValue, PatchOp semantics, digest verification |
+|---|---|
+| [guide-wasm-modules.md](./guide-wasm-modules.md) | Full ABI (`WasmInput` / `WasmOutput`, messages, limits, Rust `cdylib`) |
+| [guide-cells.md](./guide-cells.md) | `NodeRole`, `Policy` rules & capabilities, lifecycle, invoke vs tick |
+| [guide-topologies.md](./guide-topologies.md) | Wiring cells with edges, DAG ordering, route validation |
+| [guide-state.md](./guide-state.md) | `StateValue`, `PatchOp`, optimistic concurrency, external digest verification |
+| [guide-determinism.md](./guide-determinism.md) | Determinism contract and snapshot replay verification |
 | [api-reference.md](./api-reference.md) | Complete HTTP endpoint reference |
