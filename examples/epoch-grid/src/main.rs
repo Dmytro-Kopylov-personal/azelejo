@@ -435,7 +435,7 @@ async fn main() {
     println!("  📋 What this proves:");
     println!();
     println!(
-        "  1. Every one of the {} transitions has a signed receipt with:",
+        "  1. Every one of the {} transitions has a content-addressed receipt (unsigned in v0) with:",
         TICKS * GRID * GRID
     );
     println!("     • input_digest   — hash of what triggered the cell (tick epoch)");

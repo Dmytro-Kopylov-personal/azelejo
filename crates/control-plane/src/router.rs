@@ -108,9 +108,17 @@ pub fn build_with_auth(state: Arc<AppState>, auth: MutationAuthConfig) -> Router
         .route("/diff-run", post(diff_run::diff_run));
 
     let protected_mutation_routes = match auth.bearer_token {
-        Some(token) => mutation_routes.route_layer(middleware::from_fn(move |req, next| {
-            require_mutation_bearer(req, next, token.clone())
-        })),
+        Some(token) => {
+            let expected_digest = if token.trim().is_empty() {
+                None
+            } else {
+                let expected = format!("Bearer {token}");
+                Some(azulejos_core::ids::ContentDigest::of(expected.as_bytes()).0)
+            };
+            mutation_routes.route_layer(middleware::from_fn(move |req, next| {
+                require_mutation_bearer(req, next, expected_digest.clone())
+            }))
+        }
         None => mutation_routes,
     };
 
@@ -122,15 +130,20 @@ pub fn build_with_auth(state: Arc<AppState>, auth: MutationAuthConfig) -> Router
 async fn require_mutation_bearer(
     req: Request<Body>,
     next: Next,
-    expected_token: String,
+    expected_digest: Option<String>,
 ) -> Response {
-    let auth_header = req.headers().get(header::AUTHORIZATION);
-    let expected = format!("Bearer {expected_token}");
-
-    let is_valid = auth_header
-        .and_then(|value| value.to_str().ok())
-        .map(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()))
-        .unwrap_or(false);
+    let is_valid = match expected_digest {
+        Some(ref expected_hex) => req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| {
+                let actual = azulejos_core::ids::ContentDigest::of(value.as_bytes());
+                constant_time_eq(actual.0.as_bytes(), expected_hex.as_bytes())
+            })
+            .unwrap_or(false),
+        None => false,
+    };
 
     if is_valid {
         return next.run(req).await;

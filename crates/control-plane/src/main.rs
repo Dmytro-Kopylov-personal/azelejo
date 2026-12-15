@@ -12,6 +12,9 @@ async fn main() -> anyhow::Result<()> {
 
     let db_path = std::env::var("AZULEJOS_DB").unwrap_or_else(|_| "azulejos.db".to_string());
     let conn = rusqlite::Connection::open(&db_path)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     state_store::schema::apply_schema(&conn)?;
     audit::schema::apply_schema(&conn)?;
     graph::schema::apply_schema(&conn)?;
@@ -39,6 +42,9 @@ async fn main() -> anyhow::Result<()> {
 
     let auth_token = std::env::var("AZULEJOS_AUTH_TOKEN")
         .map_err(|_| anyhow::anyhow!("AZULEJOS_AUTH_TOKEN must be set"))?;
+    if auth_token.trim().is_empty() {
+        anyhow::bail!("AZULEJOS_AUTH_TOKEN must not be empty or whitespace");
+    }
 
     let app = control_plane::router::build_with_auth(
         state,

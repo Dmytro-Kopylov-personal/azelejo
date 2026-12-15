@@ -8,28 +8,31 @@ use azulejos_core::transition::TransitionResult;
 
 use crate::{transition_status_to_event_type, AuditRecord};
 
+#[derive(Default)]
+struct InMemoryAuditData {
+    receipts: HashMap<TransitionId, Receipt>,
+    records: HashMap<TransitionId, AuditRecord>,
+    last_record_per_cell: HashMap<CellId, AuditRecord>,
+}
+
 /// In-memory audit log for testing.
 ///
 /// Stores receipts and audit records keyed by `TransitionId`. Provides `get_stored_sync` for
 /// direct access in tests without going through the async trait.
 pub struct InMemoryAuditLog {
-    receipts: Arc<Mutex<HashMap<TransitionId, Receipt>>>,
-    records: Arc<Mutex<HashMap<TransitionId, AuditRecord>>>,
-    last_record_per_cell: Arc<Mutex<HashMap<CellId, AuditRecord>>>,
+    data: Arc<Mutex<InMemoryAuditData>>,
 }
 
 impl InMemoryAuditLog {
     pub fn new() -> Self {
         Self {
-            receipts: Arc::new(Mutex::new(HashMap::new())),
-            records: Arc::new(Mutex::new(HashMap::new())),
-            last_record_per_cell: Arc::new(Mutex::new(HashMap::new())),
+            data: Arc::new(Mutex::new(InMemoryAuditData::default())),
         }
     }
 
     /// Synchronous receipt lookup for use in test assertions.
     pub fn get_stored_sync(&self, transition_id: &TransitionId) -> Option<Receipt> {
-        self.receipts.lock().ok()?.get(transition_id).cloned()
+        self.data.lock().ok()?.receipts.get(transition_id).cloned()
     }
 }
 
@@ -47,20 +50,19 @@ impl crate::AuditLog for InMemoryAuditLog {
         receipt: &Receipt,
     ) -> Result<AuditId> {
         let id = AuditId::new();
+        let mut data = self
+            .data
+            .lock()
+            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
 
-        // Compute prev_record_digest from the last record for this cell.
-        let prev_record_digest = {
-            let last = self
-                .last_record_per_cell
-                .lock()
-                .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
-            match last.get(&result.cell_id) {
-                None => None,
-                Some(prev) => {
-                    let digest = ContentDigest::of_json(prev)
-                        .map_err(|e| AzulejosError::Storage(format!("chain digest error: {e}")))?;
-                    Some(digest)
-                }
+        // Compute prev_record_digest atomically under the same lock so concurrent
+        // transitions for the same cell cannot fork the Merkle chain.
+        let prev_record_digest = match data.last_record_per_cell.get(&result.cell_id) {
+            None => None,
+            Some(prev) => {
+                let digest = ContentDigest::of_json(prev)
+                    .map_err(|e| AzulejosError::Storage(format!("chain digest error: {e}")))?;
+                Some(digest)
             }
         };
 
@@ -74,31 +76,22 @@ impl crate::AuditLog for InMemoryAuditLog {
             prev_record_digest,
         };
 
-        self.last_record_per_cell
-            .lock()
-            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?
+        data.last_record_per_cell
             .insert(result.cell_id.clone(), record.clone());
-
-        self.records
-            .lock()
-            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?
-            .insert(receipt.transition_id.clone(), record);
-
-        self.receipts
-            .lock()
-            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?
+        data.records.insert(receipt.transition_id.clone(), record);
+        data.receipts
             .insert(receipt.transition_id.clone(), receipt.clone());
 
         Ok(id)
     }
 
     async fn get_trace(&self, trace_id: &TraceId) -> Result<Vec<AuditRecord>> {
-        // Filter records by trace_id from the in-memory store.
-        let records = self
-            .records
+        let data = self
+            .data
             .lock()
             .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
-        let mut matching: Vec<AuditRecord> = records
+        let mut matching: Vec<AuditRecord> = data
+            .records
             .values()
             .filter(|r| r.trace_id == *trace_id)
             .cloned()
@@ -108,9 +101,10 @@ impl crate::AuditLog for InMemoryAuditLog {
     }
 
     async fn get_receipt(&self, transition_id: &TransitionId) -> Result<Receipt> {
-        self.receipts
+        self.data
             .lock()
             .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?
+            .receipts
             .get(transition_id)
             .cloned()
             .ok_or_else(|| {
@@ -122,9 +116,10 @@ impl crate::AuditLog for InMemoryAuditLog {
     }
 
     async fn get_audit_record(&self, transition_id: &TransitionId) -> Result<AuditRecord> {
-        self.records
+        self.data
             .lock()
             .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?
+            .records
             .get(transition_id)
             .cloned()
             .ok_or_else(|| {

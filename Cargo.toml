@@ -19,7 +19,13 @@ members = [
     "crates/azulejos-mcp",
     "tests/integration",
 ]
+exclude = ["cell-modules/counter-rs"]
 resolver = "2"
+
+[workspace.lints.clippy]
+# async-trait emits #[must_use] on Pin<Box<dyn Future>> which triggers
+# clippy::double_must_use on newer rustc toolchains (1.99+).
+double_must_use = "allow"
 
 [workspace.package]
 version = "0.1.0"

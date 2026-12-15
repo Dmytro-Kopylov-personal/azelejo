@@ -1,4 +1,5 @@
 /target/
+/cell-modules/counter-rs/target/
 **/*.rs.bk
 .DS_Store
 

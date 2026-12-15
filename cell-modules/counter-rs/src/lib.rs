@@ -83,12 +83,37 @@ unsafe impl core::alloc::GlobalAlloc for BumpAllocator {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
         let size = layout.size();
         let align = layout.align();
-        let old_offset = self
-            .offset
-            .fetch_add(size + align, core::sync::atomic::Ordering::SeqCst);
-        let ptr = self.heap.get() as usize + old_offset;
-        let aligned = (ptr + align - 1) & !(align - 1);
-        aligned as *mut u8
+        let mut current = self.offset.load(core::sync::atomic::Ordering::SeqCst);
+        loop {
+            let base = self.heap.get() as usize;
+            let addr = match base.checked_add(current) {
+                Some(a) => a,
+                None => return core::ptr::null_mut(),
+            };
+            let aligned = match addr
+                .checked_add(align - 1)
+                .map(|a| a & !(align - 1))
+            {
+                Some(a) => a,
+                None => return core::ptr::null_mut(),
+            };
+            let new_offset = match aligned
+                .checked_sub(base)
+                .and_then(|o| o.checked_add(size))
+            {
+                Some(o) if o <= HEAP_SIZE => o,
+                _ => return core::ptr::null_mut(),
+            };
+            match self.offset.compare_exchange_weak(
+                current,
+                new_offset,
+                core::sync::atomic::Ordering::SeqCst,
+                core::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => return aligned as *mut u8,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     unsafe fn dealloc(&self, _ptr: *mut u8, _layout: core::alloc::Layout) {
@@ -127,20 +152,30 @@ struct WasmOutput {
 
 // ── Scratch buffer for host → module data ────────────────────────────────────
 
-static mut INPUT_BUF: [u8; 65536] = [0u8; 65536];
+const INPUT_BUF_SIZE: usize = 65536;
+
+struct InputBuf(core::cell::UnsafeCell<[u8; INPUT_BUF_SIZE]>);
+unsafe impl Sync for InputBuf {}
+
+static INPUT_BUF: InputBuf = InputBuf(core::cell::UnsafeCell::new([0u8; INPUT_BUF_SIZE]));
 
 /// Called by the host before `run`. Returns a pointer to a writable scratch
 /// buffer large enough for the WasmInput JSON.
 ///
 /// # Safety
-/// The host must write exactly `size` bytes at the returned pointer before
+/// The host must write at most `size` bytes at the returned pointer before
 /// calling `run`.
 #[no_mangle]
 pub unsafe extern "C" fn alloc(size: u32) -> *mut u8 {
-    // We use a simple static buffer. If size > 65536 the host will overflow it,
-    // but in practice WasmInput for a counter cell is a few hundred bytes.
-    let _ = size; // size is advisory; we always return the same buffer
-    INPUT_BUF.as_mut_ptr()
+    if (size as usize) <= INPUT_BUF_SIZE {
+        INPUT_BUF.0.get() as *mut u8
+    } else {
+        // Fall back to bump allocator for inputs larger than the static scratch buffer.
+        let Ok(layout) = core::alloc::Layout::from_size_align(size as usize, 1) else {
+            return core::ptr::null_mut();
+        };
+        alloc::alloc::alloc(layout)
+    }
 }
 
 /// Execute one cell transition.
@@ -165,16 +200,14 @@ pub unsafe extern "C" fn run(ptr: u32, len: u32) -> i64 {
         Err(_) => (0, 0),
     };
 
+    let next_count = count.saturating_add(1);
     let output = WasmOutput {
         ops: vec![PatchOp {
             op: "increment",
             key: "count",
             delta: 1,
         }],
-        logs: vec![format!(
-            "tick {epoch}: count was {count}, now {}",
-            count + 1
-        )],
+        logs: vec![format!("tick {epoch}: count was {count}, now {next_count}")],
     };
 
     // Serialise output and leak it into a Vec so it lives long enough for the

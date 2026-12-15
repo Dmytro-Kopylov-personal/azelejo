@@ -78,7 +78,12 @@ impl StatePatch {
                             )));
                         }
                     };
-                    result.insert(key.clone(), StateValue::Int(current + *delta));
+                    let new_int = current.checked_add(*delta).ok_or_else(|| {
+                        crate::error::AzulejosError::Internal(format!(
+                            "Increment overflow on key '{key}'"
+                        ))
+                    })?;
+                    result.insert(key.clone(), StateValue::Int(new_int));
                 }
                 PatchOp::Append { key, value } => {
                     let entry = result

@@ -53,12 +53,17 @@ pub async fn create_cell(
         )));
     }
 
+    // Recompute content-addressed policy id/digest from constraint fields so clients
+    // cannot forge an arbitrary policy_digest in future audit receipts.
+    let canonical_policy = Policy::new(req.policy.spec())
+        .map_err(|e| ApiError::bad_request(format!("invalid policy spec: {e}")))?;
+
     let cell_id = CellId::new();
     let cell_role = req.role.clone();
     let cell = Cell {
         id: cell_id.clone(),
         module_id: req.module_id,
-        policy: req.policy,
+        policy: canonical_policy,
         role: req.role,
         status: CellStatus::Idle,
     };
@@ -253,6 +258,24 @@ pub async fn invoke_cell(
                 .await
                 .map_err(ApiError::from)?;
 
+            // Enforce state write permissions and StateWriteGuard before committing.
+            if result.status == TransitionStatus::Ok {
+                if let Some(reason) = crate::handlers::check_state_write_policy(
+                    &cell.policy,
+                    &state_before_data,
+                    &result.state_patch,
+                ) {
+                    tracing::warn!(
+                        cell_id = %cell_id,
+                        role = ?cell.role,
+                        reason = %reason,
+                        "cell attempted state write forbidden by policy — ops dropped"
+                    );
+                    result.state_patch = StatePatch::empty();
+                    result.status = TransitionStatus::Failed { reason };
+                }
+            }
+
             // Commit state BEFORE resetting to Idle so no concurrent invoke
             // can start on stale state while the commit is in flight.
             if result.status == TransitionStatus::Ok {
@@ -265,7 +288,7 @@ pub async fn invoke_cell(
                         result.transition_id.clone(),
                     )
                     .await
-                    .map_err(|e| ApiError::conflict(e.to_string()))?;
+                    .map_err(ApiError::from)?;
 
                 // Compute state_after_digest locally from the patch — avoids an extra
                 // DB round-trip and cannot silently produce a wrong digest if the load

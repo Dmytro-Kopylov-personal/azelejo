@@ -184,11 +184,11 @@ async fn run_branch(
     // Apply policy overrides to the branch cell registry.
     for (cell_id, spec) in &policy_overrides {
         let policy = azulejos_core::policy::Policy::new(spec.clone())
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+            .map_err(|e| ApiError::bad_request(format!("invalid policy spec: {e}")))?;
         branch_cell_registry
             .update_policy(cell_id, policy)
             .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+            .map_err(ApiError::from)?;
     }
 
     // Compute topological execution order once — graph topology is fixed for all ticks.
@@ -259,6 +259,10 @@ async fn run_one_branch_tick(
                 FailureScenario::CellSuspend { cell_id: cid, .. } if *cid == *cell_id
             )
         }) {
+            let is_terminated = cell_registry
+                .get(cell_id)
+                .await
+                .is_ok_and(|c| c.status == CellStatus::Terminated);
             let expires_now = matches!(
                 suspend_scenario,
                 FailureScenario::CellSuspend {
@@ -266,11 +270,13 @@ async fn run_one_branch_tick(
                     ..
                 }
             );
-            let _ = cell_registry
-                .update_status(cell_id, CellStatus::Suspended)
-                .await;
-            if expires_now {
-                let _ = cell_registry.update_status(cell_id, CellStatus::Idle).await;
+            if !is_terminated {
+                let _ = cell_registry
+                    .update_status(cell_id, CellStatus::Suspended)
+                    .await;
+                if expires_now {
+                    let _ = cell_registry.update_status(cell_id, CellStatus::Idle).await;
+                }
             }
             cell_results.push(CellEpochResult {
                 cell_id: cell_id.0.to_string(),

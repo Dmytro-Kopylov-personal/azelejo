@@ -83,6 +83,12 @@ pub async fn publish_message(
             Json(json!({ "error": "Sensor cells cannot receive messages" })),
         ));
     }
+    if matches!(to_cell.status, azulejos_core::cell::CellStatus::Terminated) {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "recipient cell is Terminated" })),
+        ));
+    }
 
     let permitted = state
         .graph
@@ -110,7 +116,18 @@ pub async fn publish_message(
         ));
     }
 
-    // Enforce channel permissions via policy engine.
+    // Enforce channel permissions for both sender and recipient via policy engine.
+    let send_ok = state
+        .policy_engine
+        .check_channel_send(&from_cell.policy, &req.channel)
+        .await
+        .unwrap_or(false);
+    if !send_ok {
+        return Err(ApiError::forbidden(format!(
+            "channel '{}' send not permitted by sender policy",
+            req.channel.0
+        )));
+    }
     let recv_ok = state
         .policy_engine
         .check_channel_receive(&to_cell.policy, &req.channel)

@@ -1201,6 +1201,7 @@ dependencies = [
  "audit",
  "axum",
  "azulejos-core",
+ "azulejos-mcp",
  "control-plane",
  "graph",
  "http-body-util",

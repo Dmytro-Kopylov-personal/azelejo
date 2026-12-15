@@ -261,7 +261,9 @@ impl crate::StateStore for SqliteStateStore {
         let digest_after =
             ContentDigest::of_json(&data_after).map_err(AzulejosError::Serialization)?;
 
-        let new_revision = current_rev + 1;
+        let new_revision = current_rev
+            .checked_add(1)
+            .ok_or_else(|| AzulejosError::Internal("state revision overflow".into()))?;
         let patch_json = serde_json::to_string(&patch)?;
         let now = Utc::now().to_rfc3339();
         let tid_str = transition_id.0.to_string();
@@ -446,6 +448,7 @@ impl crate::StateStore for SqliteStateStore {
                 let now = state.updated_at.to_rfc3339();
                 let tid_str = state.updated_by.0.to_string();
                 let digest_str = state.digest.0.clone();
+                let empty_patch_json = serde_json::to_string(&StatePatch::empty())?;
                 // Store a single synthetic revision entry capturing current state.
                 tx.execute(
                     "INSERT INTO state_revisions \
@@ -455,7 +458,7 @@ impl crate::StateStore for SqliteStateStore {
                         &cid,
                         rev_to_db(state.revision)?,
                         &tid_str,
-                        "[]",
+                        &empty_patch_json,
                         &digest_str,
                         &digest_str,
                         &now

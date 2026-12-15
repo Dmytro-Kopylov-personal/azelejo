@@ -46,20 +46,24 @@ impl InvariantStore for InMemoryInvariantStore {
             kind,
             created_epoch,
         };
-        self.inner.lock().unwrap().insert(id, reg.clone());
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(id, reg.clone());
         reg
     }
 
     fn list(&self) -> Vec<RegisteredInvariant> {
-        self.inner.lock().unwrap().values().cloned().collect()
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.values().cloned().collect()
     }
 
     fn get(&self, id: InvariantId) -> Option<RegisteredInvariant> {
-        self.inner.lock().unwrap().get(&id).cloned()
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&id).cloned()
     }
 
     fn remove(&self, id: InvariantId) -> bool {
-        self.inner.lock().unwrap().remove(&id).is_some()
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&id).is_some()
     }
 }
 
@@ -81,67 +85,6 @@ impl SqliteInvariantStore {
         }
         Ok(Self { conn })
     }
-
-    fn load_all(&self) -> azulejos_core::error::Result<HashMap<InvariantId, RegisteredInvariant>> {
-        let db = self.conn.lock().map_err(|_| {
-            azulejos_core::error::AzulejosError::Internal("sqlite mutex poisoned".into())
-        })?;
-        let mut stmt = db
-            .prepare("SELECT id, payload FROM invariants")
-            .map_err(|e| {
-                azulejos_core::error::AzulejosError::Storage(format!("invariants stmt: {e}"))
-            })?;
-        let rows = stmt
-            .query_map([], |row| {
-                let id_s: String = row.get(0)?;
-                let payload: Vec<u8> = row.get(1)?;
-                Ok((id_s, payload))
-            })
-            .map_err(|e| {
-                azulejos_core::error::AzulejosError::Storage(format!("invariants q: {e}"))
-            })?;
-        let mut out = HashMap::new();
-        for row in rows {
-            let (id_s, blob) =
-                row.map_err(|e| azulejos_core::error::AzulejosError::Storage(e.to_string()))?;
-            let reg: RegisteredInvariant =
-                serde_json::from_slice(&blob).map_err(azulejos_core::error::AzulejosError::from)?;
-            if reg.id.0.to_string() != id_s {
-                return Err(azulejos_core::error::AzulejosError::Internal(
-                    "invariant id mismatch in DB".into(),
-                ));
-            }
-            out.insert(reg.id, reg);
-        }
-        Ok(out)
-    }
-
-    fn persist_map(
-        &self,
-        map: &HashMap<InvariantId, RegisteredInvariant>,
-    ) -> azulejos_core::error::Result<()> {
-        let db = self.conn.lock().map_err(|_| {
-            azulejos_core::error::AzulejosError::Internal("sqlite mutex poisoned".into())
-        })?;
-        let tx = db
-            .unchecked_transaction()
-            .map_err(|e| azulejos_core::error::AzulejosError::Storage(e.to_string()))?;
-        tx.execute_batch("DELETE FROM invariants;")
-            .map_err(|e| azulejos_core::error::AzulejosError::Storage(e.to_string()))?;
-        for reg in map.values() {
-            let blob =
-                serde_json::to_vec(reg).map_err(azulejos_core::error::AzulejosError::from)?;
-            let id = reg.id.0.to_string();
-            tx.execute(
-                "INSERT INTO invariants (id, payload) VALUES (?1, ?2)",
-                rusqlite::params![id, blob],
-            )
-            .map_err(|e| azulejos_core::error::AzulejosError::Storage(e.to_string()))?;
-        }
-        tx.commit()
-            .map_err(|e| azulejos_core::error::AzulejosError::Storage(e.to_string()))?;
-        Ok(())
-    }
 }
 
 impl InvariantStore for SqliteInvariantStore {
@@ -158,33 +101,66 @@ impl InvariantStore for SqliteInvariantStore {
             kind,
             created_epoch,
         };
-        if let Err(e) = self.load_all().and_then(|mut m| {
-            m.insert(reg.id, reg.clone());
-            self.persist_map(&m)
-        }) {
-            tracing::error!(error = %e, "invariant_store register sqlite failed");
+        match (serde_json::to_vec(&reg), self.conn.lock()) {
+            (Ok(blob), Ok(db)) => {
+                if let Err(e) = db.execute(
+                    "INSERT OR REPLACE INTO invariants (id, payload) VALUES (?1, ?2)",
+                    rusqlite::params![id.0.to_string(), blob],
+                ) {
+                    tracing::error!(error = %e, "invariant_store register sqlite failed");
+                }
+            }
+            (Err(e), _) => tracing::error!(error = %e, "invariant_store serialize failed"),
+            (_, Err(_)) => tracing::error!("invariant_store sqlite mutex poisoned"),
         }
         reg
     }
 
     fn list(&self) -> Vec<RegisteredInvariant> {
-        self.load_all()
-            .map(|m| m.into_values().collect())
-            .unwrap_or_default()
+        let Ok(db) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = db.prepare("SELECT id, payload FROM invariants") else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(|r| r.ok())
+            .filter_map(|(id_s, blob)| {
+                let reg: RegisteredInvariant = serde_json::from_slice(&blob).ok()?;
+                (reg.id.0.to_string() == id_s).then_some(reg)
+            })
+            .collect()
     }
 
     fn get(&self, id: InvariantId) -> Option<RegisteredInvariant> {
-        self.load_all().ok()?.get(&id).cloned()
+        let db = self.conn.lock().ok()?;
+        let blob: Vec<u8> = db
+            .query_row(
+                "SELECT payload FROM invariants WHERE id = ?1",
+                rusqlite::params![id.0.to_string()],
+                |r| r.get(0),
+            )
+            .ok()?;
+        serde_json::from_slice(&blob).ok()
     }
 
     fn remove(&self, id: InvariantId) -> bool {
-        let Ok(mut map) = self.load_all() else {
+        let Ok(db) = self.conn.lock() else {
             return false;
         };
-        let ok = map.remove(&id).is_some();
-        if ok && self.persist_map(&map).is_err() {
-            tracing::error!("invariant_store remove persist failed");
+        match db.execute(
+            "DELETE FROM invariants WHERE id = ?1",
+            rusqlite::params![id.0.to_string()],
+        ) {
+            Ok(n) => n > 0,
+            Err(e) => {
+                tracing::error!(error = %e, "invariant_store remove failed");
+                false
+            }
         }
-        ok
     }
 }

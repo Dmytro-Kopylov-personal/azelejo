@@ -66,11 +66,10 @@ impl StdioServe {
                 continue;
             }
 
-            if req.id.is_none() {
+            let Some(id) = req.id.clone() else {
                 Self::maybe_log_notification(&req);
                 continue;
-            }
-            let id = req.id.clone().unwrap();
+            };
 
             let result = dispatch_request(&self.svc, &req.method, &req.params).await;
 

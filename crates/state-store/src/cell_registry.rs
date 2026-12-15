@@ -330,12 +330,16 @@ impl CellRegistry for SqliteCellRegistry {
     }
 
     async fn restore_all(&self, cells: Vec<Cell>) -> Result<()> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
 
-        conn.execute("DELETE FROM cells", [])
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        tx.execute("DELETE FROM cells", [])
             .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
         for cell in cells {
@@ -344,12 +348,15 @@ impl CellRegistry for SqliteCellRegistry {
             let policy_json = serde_json::to_string(&cell.policy)?;
             let role = serde_json::to_string(&cell.role)?;
             let status = serde_json::to_string(&cell.status)?;
-            conn.execute(
+            tx.execute(
                 "INSERT INTO cells (id, module_id, policy_json, role, status) VALUES (?, ?, ?, ?, ?)",
                 rusqlite::params![&id, &module_id, &policy_json, &role, &status],
             )
             .map_err(|e| AzulejosError::Storage(e.to_string()))?;
         }
+
+        tx.commit()
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
         Ok(())
     }

@@ -3,7 +3,6 @@ use azulejos_core::cell::CellStatus;
 use azulejos_core::graph::{EdgeKind, NodeRole};
 use azulejos_core::ids::{ChannelId, ContentDigest, TraceId};
 use azulejos_core::message::{DropReason, MessageDeliveryStatus, MessageOutcome};
-use azulejos_core::policy::StatePermissions;
 use azulejos_core::receipt::Receipt;
 use azulejos_core::transition::{ExecutionContext, TickPayload, TransitionInput, TransitionStatus};
 use chrono::Utc;
@@ -109,6 +108,7 @@ pub(crate) async fn run_tick_inner(
     let tick_payload = TickPayload { epoch };
 
     // Apply MailboxFlood scenarios: inject synthetic messages into target mailboxes.
+    const MAX_MAILBOX_FLOOD: u32 = 10_000;
     for scen in &active_scenarios {
         if let azulejos_core::simulation::FailureScenario::MailboxFlood {
             cell_id,
@@ -116,7 +116,8 @@ pub(crate) async fn run_tick_inner(
             count,
         } = &scen.scenario
         {
-            for _ in 0..*count {
+            let bounded_count = (*count).min(MAX_MAILBOX_FLOOD);
+            for _ in 0..bounded_count {
                 let synthetic = azulejos_core::message::Message {
                     id: azulejos_core::ids::MessageId(uuid::Uuid::new_v4()),
                     channel_id: channel_id.clone(),
@@ -146,6 +147,11 @@ pub(crate) async fn run_tick_inner(
                     if cid == &cell_id
             )
         }) {
+            let is_terminated = state
+                .cell_registry
+                .get(&cell_id)
+                .await
+                .is_ok_and(|c| c.status == CellStatus::Terminated);
             let expires_now = matches!(
                 &suspend_scenario.scenario,
                 azulejos_core::simulation::FailureScenario::CellSuspend {
@@ -153,18 +159,20 @@ pub(crate) async fn run_tick_inner(
                     ..
                 }
             );
-            let _ = state
-                .cell_registry
-                .update_status(&cell_id, CellStatus::Suspended)
-                .await;
             state
                 .scenario_store
                 .decrement_cell_suspend(suspend_scenario.id);
-            if expires_now {
+            if !is_terminated {
                 let _ = state
                     .cell_registry
-                    .update_status(&cell_id, CellStatus::Idle)
+                    .update_status(&cell_id, CellStatus::Suspended)
                     .await;
+                if expires_now {
+                    let _ = state
+                        .cell_registry
+                        .update_status(&cell_id, CellStatus::Idle)
+                        .await;
+                }
             }
             results.push(CellTickResult {
                 cell_id: cell_id.0.to_string(),
@@ -251,10 +259,6 @@ pub(crate) async fn run_tick_inner(
         let inbox = match state.messaging.consume_all(&cell_id).await {
             Ok(msgs) => msgs,
             Err(e) => {
-                let _ = state
-                    .cell_registry
-                    .update_status(&cell_id, CellStatus::Idle)
-                    .await;
                 tracing::warn!(cell_id = %cell_id, error = %e, "failed to drain mailbox before tick");
                 vec![]
             }
@@ -320,40 +324,20 @@ pub(crate) async fn run_tick_inner(
         };
 
         if result.status == TransitionStatus::Ok {
-            // Phase 5: enforce state_permissions before committing.
-            // Use per-key overrides when available, falling back to global state_permissions.
-            let policy = &cell.policy;
-            let effective_permission = |key: &str| -> &StatePermissions {
-                policy
-                    .state_key_permissions
-                    .iter()
-                    .find(|p| p.key == key)
-                    .map(|p| &p.permission)
-                    .unwrap_or(&policy.state_permissions)
-            };
-            let write_blocked = result.state_patch.ops.iter().any(|op| {
-                use azulejos_core::state::PatchOp;
-                let key = match op {
-                    PatchOp::Set { key, .. } => key.as_str(),
-                    PatchOp::Delete { key } => key.as_str(),
-                    PatchOp::Increment { key, .. } => key.as_str(),
-                    PatchOp::Append { key, .. } => key.as_str(),
-                };
-                matches!(
-                    effective_permission(key),
-                    StatePermissions::None | StatePermissions::Read
-                )
-            });
-            if write_blocked {
+            // Enforce state_permissions, per-key state_key_permissions, and StateWriteGuard.
+            if let Some(reason) = crate::handlers::check_state_write_policy(
+                &cell.policy,
+                &state_before_data,
+                &result.state_patch,
+            ) {
                 tracing::warn!(
                     cell_id = %cell_id,
                     role = ?cell.role,
-                    "cell attempted state write but policy forbids it — ops dropped"
+                    reason = %reason,
+                    "cell attempted state write forbidden by policy — ops dropped"
                 );
                 result.state_patch = azulejos_core::state::StatePatch::empty();
-                result.status = TransitionStatus::Failed {
-                    reason: "state write forbidden by policy".into(),
-                };
+                result.status = TransitionStatus::Failed { reason };
             }
         }
 
@@ -668,7 +652,7 @@ pub(crate) async fn run_tick_inner(
             .map(|r| azulejos_core::simulation::CellEpochResult {
                 cell_id: r.cell_id.clone(),
                 skipped: r.skipped,
-                failed: r.status == "Failed",
+                failed: !r.skipped && r.status != "Ok",
                 transition_id: r.transition_id.clone(),
             })
             .collect();

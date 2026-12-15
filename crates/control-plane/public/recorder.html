@@ -85,6 +85,10 @@
       </div>
       <div class="h-6 w-px bg-white/15"></div>
       <div class="flex items-center space-x-2 bg-white/5 border border-white/10 rounded-lg px-3 py-1">
+        <span class="text-xs text-slate-400 uppercase tracking-widest">Token</span>
+        <input id="auth-token-input" type="password" placeholder="Optional Bearer token" class="bg-transparent text-xs text-slate-200 mono outline-none w-36 placeholder:text-slate-600" />
+      </div>
+      <div class="flex items-center space-x-2 bg-white/5 border border-white/10 rounded-lg px-3 py-1">
         <span class="text-xs text-slate-400 uppercase tracking-widest">Live Epoch</span>
         <span class="text-sm font-bold text-cyan-400 mono" id="live-epoch-val">0000</span>
       </div>
@@ -661,20 +665,20 @@
           messages.forEach(msg => {
             const item = document.createElement('div');
             item.className = 'p-2 flex flex-col hover:bg-white/5 transition-all';
-            let fromShort = msg.from.substring(0, 8);
-            let payloadText = '';
-            try {
-              payloadText = atob(msg.payload);
-            } catch(e) {
-              payloadText = msg.payload;
-            }
-            item.innerHTML = `
-              <div class="flex justify-between font-semibold text-slate-300">
-                <span class="text-cyan-400 mono">ch: ${msg.channel_id}</span>
-                <span>from: ${fromShort}</span>
-              </div>
-              <span class="text-[10px] text-slate-500 break-all mono mt-0.5">${payloadText}</span>
-            `;
+            const header = document.createElement('div');
+            header.className = 'flex justify-between font-semibold text-slate-300';
+            const chSpan = document.createElement('span');
+            chSpan.className = 'text-cyan-400 mono';
+            chSpan.textContent = `ch: ${msg.channel_id ?? ''}`;
+            const fromSpan = document.createElement('span');
+            fromSpan.textContent = `from: ${(msg.from ?? '').substring(0, 8)}`;
+            header.appendChild(chSpan);
+            header.appendChild(fromSpan);
+            const metaSpan = document.createElement('span');
+            metaSpan.className = 'text-[10px] text-slate-500 break-all mono mt-0.5';
+            metaSpan.textContent = `id: ${(msg.message_id ?? '').substring(0, 8)} · ${msg.timestamp ?? ''}`;
+            item.appendChild(header);
+            item.appendChild(metaSpan);
             elMailboxList.appendChild(item);
           });
         }
@@ -706,25 +710,44 @@
           stateObj.patch.ops.forEach(op => {
             const opItem = document.createElement('div');
             opItem.className = 'py-1 flex items-start space-x-2 text-[11px]';
-            
-            let symbol = '<span class="text-blue-400 font-bold">~</span>';
+
+            let symText = '~';
+            let symClass = 'text-blue-400 font-bold mono';
             let opColor = 'text-slate-300';
-            
+
             if (op.op === 'Set' || op.op === 'set') {
-              symbol = '<span class="text-green-400 font-bold">+</span>';
+              symText = '+';
+              symClass = 'text-green-400 font-bold mono';
               opColor = 'text-green-300/80';
             } else if (op.op === 'Delete' || op.op === 'delete') {
-              symbol = '<span class="text-red-400 font-bold">-</span>';
+              symText = '-';
+              symClass = 'text-red-400 font-bold mono';
               opColor = 'text-red-300/80';
             }
 
-            opItem.innerHTML = `
-              <span class="mono">${symbol}</span>
-              <div class="flex-1">
-                <span class="font-bold text-slate-300">${op.key}</span>
-                <span class="${opColor} break-all">${op.value !== undefined ? ' = ' + JSON.stringify(op.value) : ' [deleted]'}</span>
-              </div>
-            `;
+            const symEl = document.createElement('span');
+            symEl.className = symClass;
+            symEl.textContent = symText;
+
+            const bodyEl = document.createElement('div');
+            bodyEl.className = 'flex-1';
+            const keyEl = document.createElement('span');
+            keyEl.className = 'font-bold text-slate-300';
+            keyEl.textContent = String(op.key ?? '');
+            const valEl = document.createElement('span');
+            valEl.className = `${opColor} break-all`;
+            if (op.value !== undefined) {
+              valEl.textContent = ' = ' + JSON.stringify(op.value);
+            } else if (op.delta !== undefined) {
+              valEl.textContent = ' += ' + String(op.delta);
+            } else {
+              valEl.textContent = ' [deleted]';
+            }
+            bodyEl.appendChild(keyEl);
+            bodyEl.appendChild(valEl);
+
+            opItem.appendChild(symEl);
+            opItem.appendChild(bodyEl);
             elPatchOpsList.appendChild(opItem);
           });
         }
@@ -805,18 +828,31 @@
         switchToLiveMode();
       });
 
+      const elAuthToken = document.getElementById('auth-token-input');
+      if (elAuthToken) {
+        elAuthToken.value = sessionStorage.getItem('azulejos_bearer_token') || '';
+        elAuthToken.addEventListener('input', () => {
+          sessionStorage.setItem('azulejos_bearer_token', elAuthToken.value.trim());
+        });
+      }
+
       // Tick Button
       elBtnTick.addEventListener('click', async () => {
         elBtnTick.disabled = true;
         elBtnTick.innerText = "TICKING...";
         try {
-          const res = await fetch('/tick', { method: 'POST' });
+          const headers = {};
+          const token = elAuthToken ? elAuthToken.value.trim() : '';
+          if (token) {
+            headers['Authorization'] = `Bearer ${token}`;
+          }
+          const res = await fetch('/tick', { method: 'POST', headers });
           if (res.ok) {
-            const data = await res.json();
+            await res.json();
             // Automatically switch back to live to observe outcome
             switchToLiveMode();
           } else {
-            alert(`Tick failed: ${res.statusText}`);
+            alert(`Tick failed (${res.status}): ${res.statusText}`);
           }
         } catch(e) {
           console.error(e);

@@ -7,7 +7,7 @@ use axum::{
 };
 use azulejos_core::cell::CellStatus;
 use azulejos_core::graph::EdgeKind;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -16,7 +16,7 @@ use azulejos_core::ids::CellId;
 use crate::handlers::ApiError;
 use crate::state::AppState;
 
-// ── Request / response types ──────────────────────────────────────────────────
+// ── Request types ─────────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 pub struct SupervisorActionRequest {
@@ -24,14 +24,6 @@ pub struct SupervisorActionRequest {
     pub target: String,
     /// Action to perform: "restart", "terminate", or "inspect".
     pub action: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SupervisorActionResponse {
-    pub supervisor_id: String,
-    pub target_id: String,
-    pub action: String,
-    pub result: String,
 }
 
 // ── Handler ───────────────────────────────────────────────────────────────────

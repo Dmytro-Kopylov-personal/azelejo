@@ -100,6 +100,28 @@ fn router_from_conn(conn: Arc<std::sync::Mutex<Connection>>) -> anyhow::Result<a
             .map_err(|e| anyhow::anyhow!("invariants: {e}"))?,
     );
 
+    // Recover persisted epoch on reopen so ticks continue monotonically instead of overwriting epoch 1.
+    let initial_epoch: u64 = {
+        let db = conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("sqlite mutex poisoned"))?;
+        let hist_max: i64 = db
+            .query_row(
+                "SELECT COALESCE(MAX(epoch), 0) FROM tick_epoch_history",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let snap_max: i64 = db
+            .query_row(
+                "SELECT COALESCE(MAX(epoch), 0) FROM runtime_snapshots",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        u64::try_from(hist_max.max(snap_max)).unwrap_or(0)
+    };
+
     let state = Arc::new(AppState {
         runtime: Arc::new(WasmtimeEngine::new()?),
         state_store: Arc::new(SqliteStateStore::new(Arc::clone(&conn))),
@@ -109,7 +131,7 @@ fn router_from_conn(conn: Arc<std::sync::Mutex<Connection>>) -> anyhow::Result<a
         messaging: Arc::new(InProcessMessaging::new()),
         audit: Arc::new(audit::sqlite::SqliteAuditLog::new(Arc::clone(&conn))),
         policy_engine: Arc::new(policy::engine::DefaultPolicyEngine),
-        epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        epoch: Arc::new(std::sync::atomic::AtomicU64::new(initial_epoch)),
         tick_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_store,
         tick_history,
@@ -132,6 +154,10 @@ pub fn build_file_sandbox_router(path: &Path) -> anyhow::Result<axum::Router> {
     let conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| anyhow::anyhow!("sqlite journal_mode WAL: {e}"))?;
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .map_err(|e| anyhow::anyhow!("sqlite synchronous NORMAL: {e}"))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| anyhow::anyhow!("sqlite busy_timeout: {e}"))?;
     apply_catalog_schema(&conn)?;
     router_from_conn(Arc::new(std::sync::Mutex::new(conn)))
 }
@@ -164,7 +190,7 @@ pub fn try_open_file_sandbox(
     let lock_path = sandbox_lock_path(db_path)?;
     let lock_file = OpenOptions::new()
         .create(true)
-        .truncate(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)
@@ -186,7 +212,7 @@ pub fn acquire_sandbox_create_lock(db_path: &Path) -> anyhow::Result<std::fs::Fi
     }
     let lock_file = OpenOptions::new()
         .create(true)
-        .truncate(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)

@@ -25,7 +25,13 @@ pub async fn upload_module(
             "request body must contain WASM bytes",
         ));
     }
-    runtime::determinism::validate_wasm_replay_contract(&body).map_err(|e| match e {
+    let body_for_check = body.clone();
+    tokio::task::spawn_blocking(move || {
+        runtime::determinism::validate_wasm_replay_contract(&body_for_check)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("module validation task failed: {e}")))?
+    .map_err(|e| match e {
         AzulejosError::Wasm(msg) | AzulejosError::DeterminismContract(msg) => {
             ApiError::bad_request(msg)
         }

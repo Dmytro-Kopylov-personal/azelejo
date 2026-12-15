@@ -15,6 +15,7 @@ graph          = { path = "../../crates/graph" }
 messaging      = { path = "../../crates/messaging" }
 audit          = { path = "../../crates/audit" }
 policy         = { path = "../../crates/policy" }
+azulejos-mcp   = { path = "../../crates/azulejos-mcp" }
 
 # Async runtime
 tokio          = { workspace = true }

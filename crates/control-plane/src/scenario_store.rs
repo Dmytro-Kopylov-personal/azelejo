@@ -45,28 +45,33 @@ impl ScenarioStore for InMemoryScenarioStore {
             scenario,
             created_epoch,
         };
-        self.inner.lock().unwrap().insert(id, reg.clone());
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(id, reg.clone());
         reg
     }
 
     fn list(&self) -> Vec<RegisteredScenario> {
-        self.inner.lock().unwrap().values().cloned().collect()
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.values().cloned().collect()
     }
 
     fn get(&self, id: ScenarioId) -> Option<RegisteredScenario> {
-        self.inner.lock().unwrap().get(&id).cloned()
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&id).cloned()
     }
 
     fn remove(&self, id: ScenarioId) -> bool {
-        self.inner.lock().unwrap().remove(&id).is_some()
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&id).is_some()
     }
 
     fn all_active(&self) -> Vec<RegisteredScenario> {
-        self.inner.lock().unwrap().values().cloned().collect()
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.values().cloned().collect()
     }
 
     fn decrement_cell_fault(&self, id: ScenarioId) {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let remove = if let Some(reg) = map.get_mut(&id) {
             if let FailureScenario::CellFault {
                 remaining_ticks, ..
@@ -86,7 +91,7 @@ impl ScenarioStore for InMemoryScenarioStore {
     }
 
     fn decrement_cell_suspend(&self, id: ScenarioId) {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let remove = if let Some(reg) = map.get_mut(&id) {
             if let FailureScenario::CellSuspend {
                 remaining_ticks, ..
@@ -106,7 +111,7 @@ impl ScenarioStore for InMemoryScenarioStore {
     }
 
     fn remove_mailbox_floods(&self, cell_id: &azulejos_core::ids::CellId) {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, reg| {
             !matches!(&reg.scenario, FailureScenario::MailboxFlood { cell_id: cid, .. } if cid == cell_id)
         });
@@ -134,10 +139,9 @@ impl SqliteScenarioStore {
         Ok(Self { conn })
     }
 
-    fn load_all(&self) -> azulejos_core::error::Result<HashMap<ScenarioId, RegisteredScenario>> {
-        let db = self.conn.lock().map_err(|_| {
-            azulejos_core::error::AzulejosError::Internal("sqlite mutex poisoned".into())
-        })?;
+    fn load_all_locked(
+        db: &rusqlite::Connection,
+    ) -> azulejos_core::error::Result<Vec<RegisteredScenario>> {
         let mut stmt = db
             .prepare("SELECT id, payload FROM failure_scenarios")
             .map_err(|e| {
@@ -152,7 +156,7 @@ impl SqliteScenarioStore {
             .map_err(|e| {
                 azulejos_core::error::AzulejosError::Storage(format!("failure_scenarios q: {e}"))
             })?;
-        let mut out = HashMap::new();
+        let mut out = Vec::new();
         for row in rows {
             let (id_s, blob) =
                 row.map_err(|e| azulejos_core::error::AzulejosError::Storage(e.to_string()))?;
@@ -163,36 +167,71 @@ impl SqliteScenarioStore {
                     "scenario id mismatch in DB".into(),
                 ));
             }
-            out.insert(reg.id, reg);
+            out.push(reg);
         }
         Ok(out)
     }
 
-    fn persist_map(
-        &self,
-        map: &HashMap<ScenarioId, RegisteredScenario>,
-    ) -> azulejos_core::error::Result<()> {
-        let db = self.conn.lock().map_err(|_| {
-            azulejos_core::error::AzulejosError::Internal("sqlite mutex poisoned".into())
-        })?;
-        let tx = db
-            .unchecked_transaction()
-            .map_err(|e| azulejos_core::error::AzulejosError::Storage(e.to_string()))?;
-        tx.execute_batch("DELETE FROM failure_scenarios;")
-            .map_err(|e| azulejos_core::error::AzulejosError::Storage(e.to_string()))?;
-        for reg in map.values() {
-            let blob =
-                serde_json::to_vec(reg).map_err(azulejos_core::error::AzulejosError::from)?;
-            let id = reg.id.0.to_string();
+    fn mutate_one(&self, id: ScenarioId, f: impl FnOnce(&mut RegisteredScenario) -> bool) {
+        let mut db = match self.conn.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                tracing::error!("scenario_store sqlite mutex poisoned");
+                return;
+            }
+        };
+        let tx = match db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::error!(error = %e, "scenario_store tx begin failed");
+                return;
+            }
+        };
+        let id_str = id.0.to_string();
+        let row: std::result::Result<Vec<u8>, _> = tx.query_row(
+            "SELECT payload FROM failure_scenarios WHERE id = ?1",
+            rusqlite::params![&id_str],
+            |r| r.get(0),
+        );
+        let blob = match row {
+            Ok(b) => b,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return,
+            Err(e) => {
+                tracing::error!(error = %e, "scenario_store select failed");
+                return;
+            }
+        };
+        let mut reg: RegisteredScenario = match serde_json::from_slice(&blob) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "scenario_store deserialize failed");
+                return;
+            }
+        };
+        let should_remove = f(&mut reg);
+        let res = if should_remove {
             tx.execute(
-                "INSERT INTO failure_scenarios (id, payload) VALUES (?1, ?2)",
-                rusqlite::params![id, blob],
+                "DELETE FROM failure_scenarios WHERE id = ?1",
+                rusqlite::params![&id_str],
             )
-            .map_err(|e| azulejos_core::error::AzulejosError::Storage(e.to_string()))?;
+            .map(|_| ())
+        } else {
+            match serde_json::to_vec(&reg) {
+                Ok(new_blob) => tx
+                    .execute(
+                        "UPDATE failure_scenarios SET payload = ?2 WHERE id = ?1",
+                        rusqlite::params![&id_str, new_blob],
+                    )
+                    .map(|_| ()),
+                Err(e) => {
+                    tracing::error!(error = %e, "scenario_store serialize failed");
+                    return;
+                }
+            }
+        };
+        if let Err(e) = res.and_then(|()| tx.commit()) {
+            tracing::error!(error = %e, "scenario_store mutate commit failed");
         }
-        tx.commit()
-            .map_err(|e| azulejos_core::error::AzulejosError::Storage(e.to_string()))?;
-        Ok(())
     }
 }
 
@@ -204,34 +243,54 @@ impl ScenarioStore for SqliteScenarioStore {
             scenario,
             created_epoch,
         };
-        if let Err(e) = self.load_all().and_then(|mut m| {
-            m.insert(reg.id, reg.clone());
-            self.persist_map(&m)
-        }) {
-            tracing::error!(error = %e, "scenario_store register sqlite failed");
+        match (serde_json::to_vec(&reg), self.conn.lock()) {
+            (Ok(blob), Ok(db)) => {
+                if let Err(e) = db.execute(
+                    "INSERT OR REPLACE INTO failure_scenarios (id, payload) VALUES (?1, ?2)",
+                    rusqlite::params![id.0.to_string(), blob],
+                ) {
+                    tracing::error!(error = %e, "scenario_store register sqlite failed");
+                }
+            }
+            (Err(e), _) => tracing::error!(error = %e, "scenario_store serialize failed"),
+            (_, Err(_)) => tracing::error!("scenario_store sqlite mutex poisoned"),
         }
         reg
     }
 
     fn list(&self) -> Vec<RegisteredScenario> {
-        self.load_all()
-            .map(|m| m.into_values().collect())
-            .unwrap_or_default()
+        let Ok(db) = self.conn.lock() else {
+            return Vec::new();
+        };
+        Self::load_all_locked(&db).unwrap_or_default()
     }
 
     fn get(&self, id: ScenarioId) -> Option<RegisteredScenario> {
-        self.load_all().ok()?.get(&id).cloned()
+        let db = self.conn.lock().ok()?;
+        let blob: Vec<u8> = db
+            .query_row(
+                "SELECT payload FROM failure_scenarios WHERE id = ?1",
+                rusqlite::params![id.0.to_string()],
+                |r| r.get(0),
+            )
+            .ok()?;
+        serde_json::from_slice(&blob).ok()
     }
 
     fn remove(&self, id: ScenarioId) -> bool {
-        let Ok(mut map) = self.load_all() else {
+        let Ok(db) = self.conn.lock() else {
             return false;
         };
-        let ok = map.remove(&id).is_some();
-        if ok && self.persist_map(&map).is_err() {
-            tracing::error!("scenario_store remove persist failed");
+        match db.execute(
+            "DELETE FROM failure_scenarios WHERE id = ?1",
+            rusqlite::params![id.0.to_string()],
+        ) {
+            Ok(n) => n > 0,
+            Err(e) => {
+                tracing::error!(error = %e, "scenario_store remove failed");
+                false
+            }
         }
-        ok
     }
 
     fn all_active(&self) -> Vec<RegisteredScenario> {
@@ -239,52 +298,54 @@ impl ScenarioStore for SqliteScenarioStore {
     }
 
     fn decrement_cell_fault(&self, id: ScenarioId) {
-        let Ok(mut map) = self.load_all() else {
-            return;
-        };
-        let mut remove = false;
-        if let Some(reg) = map.get_mut(&id) {
+        self.mutate_one(id, |reg| {
             if let FailureScenario::CellFault {
                 remaining_ticks, ..
             } = &mut reg.scenario
             {
                 *remaining_ticks = remaining_ticks.saturating_sub(1);
-                remove = *remaining_ticks == 0;
+                *remaining_ticks == 0
+            } else {
+                false
             }
-        }
-        if remove {
-            map.remove(&id);
-        }
-        let _ = self.persist_map(&map);
+        });
     }
 
     fn decrement_cell_suspend(&self, id: ScenarioId) {
-        let Ok(mut map) = self.load_all() else {
-            return;
-        };
-        let mut remove = false;
-        if let Some(reg) = map.get_mut(&id) {
+        self.mutate_one(id, |reg| {
             if let FailureScenario::CellSuspend {
                 remaining_ticks, ..
             } = &mut reg.scenario
             {
                 *remaining_ticks = remaining_ticks.saturating_sub(1);
-                remove = *remaining_ticks == 0;
+                *remaining_ticks == 0
+            } else {
+                false
             }
-        }
-        if remove {
-            map.remove(&id);
-        }
-        let _ = self.persist_map(&map);
+        });
     }
 
     fn remove_mailbox_floods(&self, cell_id: &azulejos_core::ids::CellId) {
-        let Ok(mut map) = self.load_all() else {
+        let mut db = match self.conn.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let tx = match db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let Ok(all) = Self::load_all_locked(&tx) else {
             return;
         };
-        map.retain(|_, reg| {
-            !matches!(&reg.scenario, FailureScenario::MailboxFlood { cell_id: cid, .. } if cid == cell_id)
-        });
-        let _ = self.persist_map(&map);
+        for reg in all {
+            if matches!(&reg.scenario, FailureScenario::MailboxFlood { cell_id: cid, .. } if cid == cell_id)
+            {
+                let _ = tx.execute(
+                    "DELETE FROM failure_scenarios WHERE id = ?1",
+                    rusqlite::params![reg.id.0.to_string()],
+                );
+            }
+        }
+        let _ = tx.commit();
     }
 }

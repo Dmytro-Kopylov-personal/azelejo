@@ -42,7 +42,7 @@ impl ApiError {
 
     pub fn locked(msg: impl Into<String>) -> Self {
         // 423 Locked — another tick is in progress
-        Self(StatusCode::from_u16(423).unwrap(), msg.into())
+        Self(StatusCode::LOCKED, msg.into())
     }
 
     pub fn forbidden(msg: impl Into<String>) -> Self {
@@ -79,4 +79,62 @@ impl From<azulejos_core::error::AzulejosError> for ApiError {
             _ => Self::internal(e.to_string()),
         }
     }
+}
+
+/// Enforce `state_permissions`, per-key `state_key_permissions`, and
+/// `PolicyRule::StateWriteGuard` against a proposed `StatePatch`.
+///
+/// Returns `Some(reason)` if any operation in the patch is forbidden by the policy.
+pub(crate) fn check_state_write_policy(
+    policy: &azulejos_core::policy::Policy,
+    current_state: &std::collections::BTreeMap<String, azulejos_core::state::StateValue>,
+    patch: &azulejos_core::state::StatePatch,
+) -> Option<String> {
+    use azulejos_core::policy::{PolicyRule, StatePermissions};
+    use azulejos_core::state::{PatchOp, StateValue};
+
+    let effective_permission = |key: &str| -> &StatePermissions {
+        policy
+            .state_key_permissions
+            .iter()
+            .find(|p| p.key == key)
+            .map(|p| &p.permission)
+            .unwrap_or(&policy.state_permissions)
+    };
+
+    for op in &patch.ops {
+        let key = match op {
+            PatchOp::Set { key, .. } => key.as_str(),
+            PatchOp::Delete { key } => key.as_str(),
+            PatchOp::Increment { key, .. } => key.as_str(),
+            PatchOp::Append { key, .. } => key.as_str(),
+        };
+
+        if matches!(
+            effective_permission(key),
+            StatePermissions::None | StatePermissions::Read
+        ) {
+            return Some("state write forbidden by policy".into());
+        }
+
+        for rule in &policy.rules {
+            if let PolicyRule::StateWriteGuard {
+                key: guarded_key,
+                max_value,
+            } = rule
+            {
+                if guarded_key == key {
+                    if let Some(StateValue::Int(current)) = current_state.get(key) {
+                        if *current > *max_value {
+                            return Some(format!(
+                                "state write guard: key '{key}' value {current} exceeds max {max_value}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }

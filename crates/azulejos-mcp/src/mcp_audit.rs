@@ -24,6 +24,12 @@ impl McpAuditLog {
         };
         let conn =
             Connection::open(&path).with_context(|| format!("open MCP audit database {path:?}"))?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .context("set WAL mode on MCP audit database")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .context("set synchronous=NORMAL on MCP audit database")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .context("set busy_timeout on MCP audit database")?;
         conn.execute_batch(
             r"
             CREATE TABLE IF NOT EXISTS mcp_exchange (
@@ -71,7 +77,10 @@ impl McpAuditLog {
             .and_then(|v| v.as_str())
             .map(str::to_string);
 
-        let g = self.conn.lock().expect("audit mutex poisoned");
+        let g = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit mutex poisoned"))?;
         g.execute(
             r"INSERT INTO mcp_exchange (ts, rpc_json_id, method, tool_name, session_id, request_line, response_json, jsonrpc_error)
               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -94,5 +103,9 @@ fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
-    format!("{}… [truncated {} bytes]", &s[..max], s.len() - max)
+    let cut = (0..=max)
+        .rev()
+        .find(|&i| s.is_char_boundary(i))
+        .unwrap_or(0);
+    format!("{}… [truncated {} bytes]", &s[..cut], s.len() - cut)
 }

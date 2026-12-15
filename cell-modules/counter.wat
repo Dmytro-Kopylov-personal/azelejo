@@ -51,13 +51,11 @@
   ;; Place the WasmOutput JSON at address 0 in the data section.
   ;; The host will read memory[0..output_len] after run() returns.
   ;;
-  ;; NOTE: the length (71) must match the byte count of this string exactly.
+  ;; NOTE: the length (68) must match the byte count of this string exactly.
   ;; If you edit the string, recount and update the i64.const in run() below.
   ;;
-  ;;  { "ops": [ { "op": "increment", "key": "count", "delta": 1 } ], "logs": [ "tick" ] }
-  ;;   ^                                                                                   ^
-  ;;  0                                                                                   70
-  ;;  71 bytes total
+  ;;  {"ops":[{"op":"increment","key":"count","delta":1}],"logs":["tick"]}
+  ;;  68 bytes total
   (data (i32.const 0)
     "{\"ops\":[{\"op\":\"increment\",\"key\":\"count\",\"delta\":1}],\"logs\":[\"tick\"]}"
   )
@@ -74,11 +72,11 @@
   ;; Called with (ptr, len) pointing to the WasmInput JSON the host wrote.
   ;; Returns a packed i64:
   ;;   high 32 bits = output pointer (0 = our data section)
-  ;;   low  32 bits = output length  (71 bytes)
+  ;;   low  32 bits = output length  (68 bytes)
   ;;
-  ;; Packed value: (0 << 32) | 71 = 71
+  ;; Packed value: (0 << 32) | 68 = 68
   (func (export "run") (param $ptr i32) (param $len i32) (result i64)
-    i64.const 71
+    i64.const 68
   )
 
 )

@@ -357,6 +357,9 @@ impl crate::GraphStore for SqlitePetgraphStore {
     }
 
     async fn topological_order(&self) -> Result<Vec<CellId>> {
+        use petgraph::Direction;
+        use std::collections::BTreeSet;
+
         let graph = self.graph.read().map_err(|e| lock_err("graph", e))?;
         let node_index = self
             .node_index
@@ -364,23 +367,55 @@ impl crate::GraphStore for SqlitePetgraphStore {
             .map_err(|e| lock_err("node_index", e))?;
 
         // Build a reverse lookup: NodeIndex → CellId
-        let index_to_cell: HashMap<petgraph::stable_graph::NodeIndex, CellId> = node_index
+        let index_to_cell: HashMap<NodeIndex, CellId> = node_index
             .iter()
             .map(|(cell, idx)| (*idx, cell.clone()))
             .collect();
 
-        let order = petgraph::algo::toposort(&*graph, None).map_err(|cycle| {
-            let cell_id = index_to_cell
-                .get(&cycle.node_id())
-                .map(|c| c.0.to_string())
-                .unwrap_or_else(|| "unknown".into());
-            AzulejosError::GraphCycle(cell_id)
-        })?;
+        // Canonical Kahn's algorithm with a BTreeSet keyed by (Uuid, NodeIndex).
+        // Unlike petgraph::algo::toposort (whose tie-breaking depends on NodeIndex
+        // insertion order / DB row order), this guarantees an identical execution
+        // order across restarts, replays, and snapshot restores.
+        let mut in_degree: HashMap<NodeIndex, usize> = HashMap::with_capacity(graph.node_count());
+        let mut ready: BTreeSet<(Uuid, NodeIndex)> = BTreeSet::new();
 
-        Ok(order
-            .into_iter()
-            .filter_map(|idx| index_to_cell.get(&idx).cloned())
-            .collect())
+        for idx in graph.node_indices() {
+            let deg = graph.neighbors_directed(idx, Direction::Incoming).count();
+            in_degree.insert(idx, deg);
+            if deg == 0 {
+                if let Some(cell) = index_to_cell.get(&idx) {
+                    ready.insert((cell.0, idx));
+                }
+            }
+        }
+
+        let mut result = Vec::with_capacity(graph.node_count());
+        while let Some((uuid, idx)) = ready.pop_first() {
+            result.push(CellId(uuid));
+            for neighbor in graph.neighbors_directed(idx, Direction::Outgoing) {
+                if let Some(deg) = in_degree.get_mut(&neighbor) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        if let Some(cell) = index_to_cell.get(&neighbor) {
+                            ready.insert((cell.0, neighbor));
+                        }
+                    }
+                }
+            }
+        }
+
+        if result.len() != graph.node_count() {
+            let cycle_cell = in_degree
+                .iter()
+                .filter(|(_, &deg)| deg > 0)
+                .filter_map(|(idx, _)| index_to_cell.get(idx).map(|c| c.0))
+                .min()
+                .map(|u| u.to_string())
+                .unwrap_or_else(|| "unknown".into());
+            return Err(AzulejosError::GraphCycle(cycle_cell));
+        }
+
+        Ok(result)
     }
 
     async fn list_nodes(&self) -> Result<Vec<azulejos_core::snapshot::GraphNode>> {
@@ -411,14 +446,18 @@ impl crate::GraphStore for SqlitePetgraphStore {
         edges: Vec<azulejos_core::graph::Edge>,
     ) -> Result<()> {
         {
-            let conn = self.conn.lock().map_err(conn_err)?;
-            conn.execute_batch("DELETE FROM graph_nodes; DELETE FROM graph_edges;")
+            let mut conn = self.conn.lock().map_err(conn_err)?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+            tx.execute_batch("DELETE FROM graph_nodes; DELETE FROM graph_edges;")
                 .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
             for node in &nodes {
                 let cell_id_str = node.cell_id.0.to_string();
                 let role_json = serde_json::to_string(&node.role)?;
-                conn.execute(
+                tx.execute(
                     "INSERT INTO graph_nodes (cell_id, role) VALUES (?, ?)",
                     params![cell_id_str, role_json],
                 )
@@ -430,13 +469,16 @@ impl crate::GraphStore for SqlitePetgraphStore {
                 let from_str = edge.from.0.to_string();
                 let to_str = edge.to.0.to_string();
                 let kind_json = serde_json::to_string(&edge.kind)?;
-                conn.execute(
+                tx.execute(
                     "INSERT INTO graph_edges (id, from_cell, to_cell, kind_json, active) \
                      VALUES (?, ?, ?, ?, 1)",
                     params![edge_id_str, from_str, to_str, kind_json],
                 )
                 .map_err(|e| AzulejosError::Storage(e.to_string()))?;
             }
+
+            tx.commit()
+                .map_err(|e| AzulejosError::Storage(e.to_string()))?;
         }
 
         // Rebuild the in-memory petgraph index from scratch.

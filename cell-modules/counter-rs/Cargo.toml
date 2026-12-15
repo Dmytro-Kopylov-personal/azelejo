@@ -1,3 +1,5 @@
+[workspace]
+
 [package]
 name = "counter-rs"
 version = "0.1.0"
@@ -15,9 +17,13 @@ crate-type = ["cdylib"]
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 
+[profile.dev]
+panic = "abort"
+
 [profile.release]
 # Optimise for size — WASM modules are downloaded/validated every upload
 opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+panic = "abort"

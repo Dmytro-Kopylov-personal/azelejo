@@ -172,6 +172,12 @@ impl AzulejosMcp {
         .to_string()
     }
 
+    fn validate_uuid<'a>(label: &str, raw: &'a str) -> Result<&'a str, String> {
+        let trimmed = raw.trim();
+        uuid::Uuid::parse_str(trimmed).map_err(|_| format!("invalid {label}: must be a UUID"))?;
+        Ok(trimmed)
+    }
+
     fn pack_err(msg: impl Into<String>) -> String {
         serde_json::json!({ "error": msg.into() }).to_string()
     }
@@ -326,17 +332,22 @@ impl AzulejosMcp {
         let removed = removed_entry.is_some();
         let mut file_deleted = false;
         if let Some(entry) = removed_entry {
-            if let Some(ref path) = entry.db_path {
+            let db_path = entry.db_path.clone();
+            // Drop router/SQLite connection and release flock before unlinking files.
+            drop(entry);
+            if let Some(ref path) = db_path {
                 file_deleted = std::fs::remove_file(path).is_ok();
+                let mut wal_os = path.as_os_str().to_os_string();
+                wal_os.push("-wal");
+                let _ = std::fs::remove_file(PathBuf::from(wal_os));
+                let mut shm_os = path.as_os_str().to_os_string();
+                shm_os.push("-shm");
+                let _ = std::fs::remove_file(PathBuf::from(shm_os));
                 let meta_p = sandbox_meta_path(path);
-                let lock_p = sandbox_lock_path(path).ok();
-                drop(entry);
                 let _ = std::fs::remove_file(meta_p);
-                if let Some(lock_p) = lock_p {
+                if let Ok(lock_p) = sandbox_lock_path(path) {
                     let _ = std::fs::remove_file(lock_p);
                 }
-            } else {
-                drop(entry);
             }
         }
         serde_json::json!({
@@ -459,6 +470,10 @@ impl AzulejosMcp {
             cell_id,
         }: CellIdArgs,
     ) -> String {
+        let cell_id = match Self::validate_uuid("cell_id", &cell_id) {
+            Ok(id) => id,
+            Err(e) => return Self::pack_err(e),
+        };
         let Ok(router) = self.get_router(&session_id).await else {
             return Self::pack_err("unknown session_id");
         };
@@ -476,6 +491,10 @@ impl AzulejosMcp {
             cell_id,
         }: CellIdArgs,
     ) -> String {
+        let cell_id = match Self::validate_uuid("cell_id", &cell_id) {
+            Ok(id) => id,
+            Err(e) => return Self::pack_err(e),
+        };
         let Ok(router) = self.get_router(&session_id).await else {
             return Self::pack_err("unknown session_id");
         };
@@ -493,6 +512,10 @@ impl AzulejosMcp {
             cell_id,
         }: CellIdArgs,
     ) -> String {
+        let cell_id = match Self::validate_uuid("cell_id", &cell_id) {
+            Ok(id) => id,
+            Err(e) => return Self::pack_err(e),
+        };
         let Ok(router) = self.get_router(&session_id).await else {
             return Self::pack_err("unknown session_id");
         };
@@ -511,6 +534,10 @@ impl AzulejosMcp {
             payload_base64,
         }: CellInvokeArgs,
     ) -> String {
+        let cell_id = match Self::validate_uuid("cell_id", &cell_id) {
+            Ok(id) => id,
+            Err(e) => return Self::pack_err(e),
+        };
         let Ok(router) = self.get_router(&session_id).await else {
             return Self::pack_err("unknown session_id");
         };
@@ -589,6 +616,10 @@ impl AzulejosMcp {
             snapshot_id,
         }: SnapshotGetArgs,
     ) -> String {
+        let snapshot_id = match Self::validate_uuid("snapshot_id", &snapshot_id) {
+            Ok(id) => id,
+            Err(e) => return Self::pack_err(e),
+        };
         let Ok(router) = self.get_router(&session_id).await else {
             return Self::pack_err("unknown session_id");
         };
@@ -606,6 +637,10 @@ impl AzulejosMcp {
             transition_id,
         }: TransitionIdArgs,
     ) -> String {
+        let transition_id = match Self::validate_uuid("transition_id", &transition_id) {
+            Ok(id) => id,
+            Err(e) => return Self::pack_err(e),
+        };
         let Ok(router) = self.get_router(&session_id).await else {
             return Self::pack_err("unknown session_id");
         };
@@ -623,6 +658,10 @@ impl AzulejosMcp {
             transition_id,
         }: TransitionIdArgs,
     ) -> String {
+        let transition_id = match Self::validate_uuid("transition_id", &transition_id) {
+            Ok(id) => id,
+            Err(e) => return Self::pack_err(e),
+        };
         let Ok(router) = self.get_router(&session_id).await else {
             return Self::pack_err("unknown session_id");
         };
@@ -648,10 +687,11 @@ impl AzulejosMcp {
         };
         const MAX: usize = 24_000;
         let trimmed = if text.len() > MAX {
-            format!(
-                "{}…\n\n_[truncated to {MAX} chars]_",
-                &text[..MAX.min(text.len())]
-            )
+            let cut = (0..=MAX)
+                .rev()
+                .find(|&i| text.is_char_boundary(i))
+                .unwrap_or(0);
+            format!("{}…\n\n_[truncated to {cut} bytes]_", &text[..cut])
         } else {
             text.to_string()
         };

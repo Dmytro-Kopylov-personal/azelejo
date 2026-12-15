@@ -143,6 +143,7 @@ impl WasmtimeEngine {
         let mut config = wasmtime::Config::new();
         config.consume_fuel(true);
         config.epoch_interruption(true);
+        config.cranelift_nan_canonicalization(true);
         let engine = wasmtime::Engine::new(&config)
             .map_err(|e| AzulejosError::Internal(format!("wasmtime engine init failed: {e}")))?;
 
@@ -316,12 +317,12 @@ impl crate::WasmRuntime for WasmtimeEngine {
         // Belt-and-suspenders outer timeout with small grace window so epoch
         // interruption normally triggers first and cleans up the blocking thread.
         let join_result = tokio::time::timeout(
-            time_limit + Duration::from_millis(EPOCH_TICK_MS * 5),
+            time_limit.saturating_add(Duration::from_millis(EPOCH_TICK_MS * 5)),
             exec_future,
         )
         .await;
 
-        let duration_ns = start_total.elapsed().as_nanos() as u64;
+        let duration_ns = u64::try_from(start_total.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         let outcome = match join_result {
             Err(_elapsed) => ExecOutcome::Limited {
@@ -368,10 +369,20 @@ impl crate::WasmRuntime for WasmtimeEngine {
             .into_iter()
             .filter_map(|m| {
                 // Parse destination cell UUID — skip malformed entries rather than failing.
-                let to_uuid = uuid::Uuid::parse_str(&m.to).ok()?;
-                let payload = base64::engine::general_purpose::STANDARD
-                    .decode(&m.payload)
-                    .ok()?;
+                let to_uuid = match uuid::Uuid::parse_str(&m.to) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        tracing::warn!(cell_id = %cell_id, raw_to = %m.to, error = %e, "dropping emitted message with invalid destination UUID");
+                        return None;
+                    }
+                };
+                let payload = match base64::engine::general_purpose::STANDARD.decode(&m.payload) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!(cell_id = %cell_id, channel = %m.channel, error = %e, "dropping emitted message with invalid base64 payload");
+                        return None;
+                    }
+                };
                 Some(azulejos_core::message::Message {
                     id: azulejos_core::ids::MessageId::new(),
                     channel_id: azulejos_core::ids::ChannelId(m.channel),
@@ -404,31 +415,50 @@ impl crate::WasmRuntime for WasmtimeEngine {
     }
 }
 
-/// wasmtime `ResourceLimiter` that enforces a per-Store memory cap.
+/// Upper bound on WASM table elements per table to prevent host OOM via `table.grow`.
+const MAX_TABLE_ELEMENTS: u32 = 10_000;
+
+/// wasmtime `ResourceLimiter` that enforces per-Store memory and table caps.
 ///
 /// Wired via `Store::limiter(|state| state as &mut dyn ResourceLimiter)` so
-/// that every `memory.grow` instruction checks the budget before proceeding.
+/// that every initial allocation and `memory.grow` / `table.grow` instruction
+/// checks the budget before proceeding.
 struct MemoryLimiter {
     limit_bytes: usize,
+    allocated_bytes: usize,
+    memory_denied: bool,
 }
 
 impl wasmtime::ResourceLimiter for MemoryLimiter {
     fn memory_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
         _maximum: Option<usize>,
     ) -> anyhow::Result<bool> {
-        Ok(desired <= self.limit_bytes)
+        let delta = desired.saturating_sub(current);
+        let next_total = self.allocated_bytes.saturating_add(delta);
+        if desired <= self.limit_bytes && next_total <= self.limit_bytes {
+            self.allocated_bytes = next_total;
+            Ok(true)
+        } else {
+            self.memory_denied = true;
+            Ok(false)
+        }
     }
 
     fn table_growing(
         &mut self,
         _current: u32,
-        _desired: u32,
+        desired: u32,
         _maximum: Option<u32>,
     ) -> anyhow::Result<bool> {
-        Ok(true) // no table-size limit
+        if desired <= MAX_TABLE_ELEMENTS {
+            Ok(true)
+        } else {
+            self.memory_denied = true;
+            Ok(false)
+        }
     }
 }
 
@@ -441,11 +471,13 @@ fn run_in_wasm(
     memory_limit_bytes: u64,
     epoch_ticks: u64,
 ) -> ExecOutcome {
-    // Enforce memory limit via wasmtime ResourceLimiter.
+    // Enforce memory and table limits via wasmtime ResourceLimiter.
     let mut store = wasmtime::Store::new(
         &engine,
         MemoryLimiter {
-            limit_bytes: memory_limit_bytes as usize,
+            limit_bytes: usize::try_from(memory_limit_bytes).unwrap_or(usize::MAX),
+            allocated_bytes: 0,
+            memory_denied: false,
         },
     );
     store.limiter(|state| state as &mut dyn wasmtime::ResourceLimiter);
@@ -457,7 +489,16 @@ fn run_in_wasm(
 
     let instance = match wasmtime::Instance::new(&mut store, &module, &[]) {
         Ok(i) => i,
-        Err(e) => return ExecOutcome::HostError(format!("Instance::new failed: {e}")),
+        Err(e) => {
+            if store.data().memory_denied {
+                return ExecOutcome::Limited {
+                    status: TransitionStatus::LimitExceeded {
+                        limit: LimitKind::Memory,
+                    },
+                };
+            }
+            return ExecOutcome::HostError(format!("Instance::new failed: {e}"));
+        }
     };
 
     let memory = match instance.get_memory(&mut store, "memory") {
@@ -476,19 +517,28 @@ fn run_in_wasm(
     };
 
     // Write WasmInput into WASM memory
-    let input_len = input_json.len() as i32;
+    let input_len = match i32::try_from(input_json.len()) {
+        Ok(n) => n,
+        Err(_) => {
+            return ExecOutcome::HostError(format!(
+                "WasmInput length {} exceeds i32::MAX",
+                input_json.len()
+            ));
+        }
+    };
     let input_ptr = match alloc.call(&mut store, input_len) {
         Ok(p) => p,
-        Err(e) => return classify_wasm_error(e),
+        Err(e) => return classify_wasm_error(e, store.data().memory_denied),
     };
-    if let Err(e) = memory.write(&mut store, input_ptr as usize, &input_json) {
+    let input_offset = (input_ptr as u32) as usize;
+    if let Err(e) = memory.write(&mut store, input_offset, &input_json) {
         return ExecOutcome::HostError(format!("memory write failed: {e}"));
     }
 
     // Execute
     let packed_result = match run_fn.call(&mut store, (input_ptr, input_len)) {
         Ok(r) => r,
-        Err(e) => return classify_wasm_error(e),
+        Err(e) => return classify_wasm_error(e, store.data().memory_denied),
     };
 
     // Unpack output pointer and length from packed i64
@@ -524,7 +574,7 @@ fn run_in_wasm(
 ///
 /// Uses the typed `TrapCode` API — not string matching — so this is stable
 /// across wasmtime version upgrades.
-fn classify_wasm_error(e: anyhow::Error) -> ExecOutcome {
+fn classify_wasm_error(e: anyhow::Error, memory_denied: bool) -> ExecOutcome {
     use wasmtime::Trap;
     let status = match e.downcast_ref::<Trap>() {
         Some(Trap::OutOfFuel) => TransitionStatus::LimitExceeded {
@@ -532,6 +582,9 @@ fn classify_wasm_error(e: anyhow::Error) -> ExecOutcome {
         },
         Some(Trap::Interrupt) => TransitionStatus::LimitExceeded {
             limit: LimitKind::Time,
+        },
+        _ if memory_denied => TransitionStatus::LimitExceeded {
+            limit: LimitKind::Memory,
         },
         _ => TransitionStatus::Panicked {
             trap: e.to_string(),
@@ -603,6 +656,110 @@ mod tests {
             result.status,
             TransitionStatus::LimitExceeded {
                 limit: LimitKind::Time
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn initial_memory_exceeding_limit_reports_memory_limit_exceeded() {
+        let engine = WasmtimeEngine::new().expect("engine init");
+        // Requests 4 pages (256 KiB) initial memory while policy allows only 64 KiB.
+        let wat = r#"
+            (module
+              (memory (export "memory") 4)
+              (func (export "alloc") (param i32) (result i32) i32.const 1024)
+              (func (export "run") (param i32 i32) (result i64) i64.const 0))
+        "#;
+
+        let cell_id = CellId::new();
+        let mut spec = Policy::default_worker().expect("default policy").spec();
+        spec.memory_limit_bytes = 64 * 1024;
+        let policy = Policy::new(spec).expect("policy");
+
+        let state = CellState {
+            cell_id: cell_id.clone(),
+            revision: 0,
+            data: BTreeMap::new(),
+            digest: ContentDigest::of_json(&BTreeMap::<String, StateValue>::new()).expect("digest"),
+            updated_at: Utc::now(),
+            updated_by: TransitionId::new(),
+        };
+
+        let input = TransitionInput {
+            cell_id,
+            state_revision_expected: 0,
+            state,
+            policy,
+            messages: vec![],
+            invocation: None,
+            tick: None,
+            context: ExecutionContext {
+                trace_id: TraceId::new(),
+                parent_transition_id: None,
+                triggered_at: Utc::now(),
+            },
+        };
+
+        let result = engine
+            .execute(input, wat.as_bytes())
+            .await
+            .expect("execute returns Ok(TransitionResult)");
+
+        assert_eq!(
+            result.status,
+            TransitionStatus::LimitExceeded {
+                limit: LimitKind::Memory
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn table_growth_beyond_cap_is_denied() {
+        let engine = WasmtimeEngine::new().expect("engine init");
+        // Attempt to allocate a table larger than MAX_TABLE_ELEMENTS (10_000).
+        let wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (table 20000 funcref)
+              (func (export "alloc") (param i32) (result i32) i32.const 1024)
+              (func (export "run") (param i32 i32) (result i64) i64.const 0))
+        "#;
+
+        let cell_id = CellId::new();
+        let policy = Policy::default_worker().expect("default policy");
+        let state = CellState {
+            cell_id: cell_id.clone(),
+            revision: 0,
+            data: BTreeMap::new(),
+            digest: ContentDigest::of_json(&BTreeMap::<String, StateValue>::new()).expect("digest"),
+            updated_at: Utc::now(),
+            updated_by: TransitionId::new(),
+        };
+
+        let input = TransitionInput {
+            cell_id,
+            state_revision_expected: 0,
+            state,
+            policy,
+            messages: vec![],
+            invocation: None,
+            tick: None,
+            context: ExecutionContext {
+                trace_id: TraceId::new(),
+                parent_transition_id: None,
+                triggered_at: Utc::now(),
+            },
+        };
+
+        let result = engine
+            .execute(input, wat.as_bytes())
+            .await
+            .expect("execute returns Ok(TransitionResult)");
+
+        assert_eq!(
+            result.status,
+            TransitionStatus::LimitExceeded {
+                limit: LimitKind::Memory
             }
         );
     }

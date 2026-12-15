@@ -1,6 +1,6 @@
 use azulejos_core::error::{AzulejosError, Result};
 use azulejos_core::ids::{CellId, ContentDigest, TransitionId};
-use azulejos_core::state::{CellState, PatchOp, StatePatch, StateRevision, StateValue};
+use azulejos_core::state::{CellState, StatePatch, StateRevision};
 use chrono::Utc;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -75,12 +75,16 @@ impl crate::StateStore for InMemoryStateStore {
             });
         }
 
-        for op in patch.ops {
-            apply_op(&mut state.data, op)?;
-        }
+        let new_data = patch.apply_to_data(&state.data)?;
+        let new_revision = state
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| AzulejosError::Internal("state revision overflow".into()))?;
+        let new_digest = ContentDigest::of_json(&new_data).map_err(AzulejosError::Serialization)?;
 
-        state.revision += 1;
-        state.digest = ContentDigest::of_json(&state.data).map_err(AzulejosError::Serialization)?;
+        state.data = new_data;
+        state.revision = new_revision;
+        state.digest = new_digest;
         state.updated_at = Utc::now();
         state.updated_by = transition_id;
 
@@ -104,42 +108,4 @@ impl crate::StateStore for InMemoryStateStore {
         }
         Ok(())
     }
-}
-
-/// Apply a single `PatchOp` to the state data map.
-fn apply_op(data: &mut BTreeMap<String, StateValue>, op: PatchOp) -> Result<()> {
-    match op {
-        PatchOp::Set { key, value } => {
-            data.insert(key, value);
-        }
-        PatchOp::Delete { key } => {
-            data.remove(&key);
-        }
-        PatchOp::Increment { key, delta } => {
-            let current = match data.get(&key) {
-                None => 0i64,
-                Some(StateValue::Int(n)) => *n,
-                Some(other) => {
-                    return Err(AzulejosError::Internal(format!(
-                        "Increment: key '{key}' has non-Int value ({other:?})"
-                    )));
-                }
-            };
-            data.insert(key, StateValue::Int(current + delta));
-        }
-        PatchOp::Append { key, value } => {
-            let entry = data
-                .entry(key.clone())
-                .or_insert_with(|| StateValue::List(vec![]));
-            match entry {
-                StateValue::List(v) => v.push(value),
-                other => {
-                    return Err(AzulejosError::Internal(format!(
-                        "Append: key '{key}' has non-List value ({other:?})"
-                    )));
-                }
-            }
-        }
-    }
-    Ok(())
 }

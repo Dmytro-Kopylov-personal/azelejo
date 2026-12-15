@@ -22,16 +22,17 @@ pub fn apply_schema(conn: &rusqlite::Connection) -> Result<()> {
         );
 
         CREATE TABLE IF NOT EXISTS receipts (
-            transition_id       TEXT PRIMARY KEY,
-            cell_id             TEXT NOT NULL,
-            module_id           TEXT NOT NULL,
-            policy_digest       TEXT NOT NULL,
-            input_digest        TEXT NOT NULL,
-            output_digest       TEXT NOT NULL,
-            state_before_digest TEXT NOT NULL,
-            state_after_digest  TEXT NOT NULL,
-            status              TEXT NOT NULL,
-            timestamp           TEXT NOT NULL
+            transition_id         TEXT PRIMARY KEY,
+            cell_id               TEXT NOT NULL,
+            module_id             TEXT NOT NULL,
+            policy_digest         TEXT NOT NULL,
+            input_digest          TEXT NOT NULL,
+            output_digest         TEXT NOT NULL,
+            state_before_digest   TEXT NOT NULL,
+            state_after_digest    TEXT NOT NULL,
+            status                TEXT NOT NULL,
+            message_outcomes_json TEXT NOT NULL DEFAULT '[]',
+            timestamp             TEXT NOT NULL
         );
 
         CREATE INDEX IF NOT EXISTS idx_audit_trace   ON audit_records(trace_id);
@@ -41,23 +42,30 @@ pub fn apply_schema(conn: &rusqlite::Connection) -> Result<()> {
     )
     .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
-    // Idempotent migration: add prev_record_digest if the column does not exist yet.
-    // SQLite does not support IF NOT EXISTS on ALTER TABLE, so we ignore the
-    // "duplicate column" error (error code 1, message contains "duplicate column").
-    let migrate = conn.execute(
+    // Idempotent column migrations for databases created with older schemas.
+    add_column_if_missing(
+        conn,
         "ALTER TABLE audit_records ADD COLUMN prev_record_digest TEXT",
-        [],
-    );
-    match migrate {
-        Ok(_) => {}
-        Err(rusqlite::Error::SqliteFailure(ref err, _))
-            if err.code == rusqlite::ErrorCode::Unknown =>
-        {
-            // SQLite returns SQLITE_ERROR (code 1) for "duplicate column name" —
-            // this is the expected case when the column already exists.
-        }
-        Err(e) => return Err(AzulejosError::Storage(e.to_string())),
-    }
+    )?;
+    add_column_if_missing(
+        conn,
+        "ALTER TABLE receipts ADD COLUMN message_outcomes_json TEXT NOT NULL DEFAULT '[]'",
+    )?;
 
     Ok(())
+}
+
+fn add_column_if_missing(conn: &rusqlite::Connection, sql: &str) -> Result<()> {
+    match conn.execute(sql, []) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(ref err, ref msg))
+            if err.code == rusqlite::ErrorCode::Unknown
+                && msg
+                    .as_deref()
+                    .is_some_and(|m| m.to_lowercase().contains("duplicate column")) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(AzulejosError::Storage(e.to_string())),
+    }
 }
