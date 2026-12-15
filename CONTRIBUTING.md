@@ -38,4 +38,4 @@ Please avoid large framework integrations, speculative distributed-systems featu
 
 ## WASM cell modules
 
-Uploaded modules are checked for a minimal **replay contract**: imports from WASI (clock, random, I/O) are rejected at upload time. Modules should only use the Azulejos ABI (`memory`, `alloc`, `run`). See [docs/guide-determinism.md](docs/guide-determinism.md).
+Uploaded modules are checked for a minimal **replay contract**: all host imports (including WASI clock, random, and I/O) are rejected at upload time and before execution. Modules should only export the Azulejos ABI (`memory`, `alloc`, `run`). See [docs/guide-determinism.md](docs/guide-determinism.md).

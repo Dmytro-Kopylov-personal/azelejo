@@ -193,6 +193,22 @@ Standalone binary (`azulejos`):
 - Persists modules (`wasm_modules`), cells (`cells`), state (`state_kv`, `state_revisions`), graph (`graph_nodes`, `graph_edges`), and audit/receipts (`audit_records`, `receipts`) in SQLite.
 - Uses in-memory stores for snapshots, tick history, scenarios, invariants, and mailboxes (SQLite implementations `SqliteSnapshotStore`, `SqliteTickEpochHistory`, `SqliteScenarioStore`, `SqliteInvariantStore` also exist in `control-plane` and are wired in `azulejos-mcp` durable sandboxes).
 
+#### Persistence matrix
+
+| Component | `azulejos` server (`control-plane`) | `azulejos-mcp` durable (`AZULEJOS_MCP_SANDBOX_DATA`) | `azulejos-mcp` ephemeral (default) |
+|---|---|---|---|
+| Modules (`wasm_modules`) | SQLite (`AZULEJOS_DB`) | SQLite (`{uuid}.db`) | In-memory SQLite (`:memory:`) |
+| Cells (`cells`) | SQLite (`AZULEJOS_DB`) | SQLite (`{uuid}.db`) | In-memory SQLite (`:memory:`) |
+| State & revisions (`state_kv`, `state_revisions`) | SQLite (`AZULEJOS_DB`) | SQLite (`{uuid}.db`) | In-memory SQLite (`:memory:`) |
+| Graph (`graph_nodes`, `graph_edges`) | SQLite (`AZULEJOS_DB`) | SQLite (`{uuid}.db`) | In-memory SQLite (`:memory:`) |
+| Audit & receipts (`audit_records`, `receipts`) | SQLite (`AZULEJOS_DB`) | SQLite (`{uuid}.db`) | In-memory SQLite (`:memory:`) |
+| Snapshots (`runtime_snapshots`) | In-memory (lost on restart) | SQLite (`{uuid}.db`) | In-memory SQLite (`:memory:`) |
+| Tick history (`tick_epoch_history`) | In-memory (lost on restart) | SQLite (`{uuid}.db`) | In-memory SQLite (`:memory:`) |
+| Failure scenarios (`failure_scenarios`) | In-memory (lost on restart) | SQLite (`{uuid}.db`) | In-memory SQLite (`:memory:`) |
+| Invariants (`invariants`) | In-memory (lost on restart) | SQLite (`{uuid}.db`) | In-memory SQLite (`:memory:`) |
+| Mailboxes (`InProcessMessaging`) | In-memory (lost on restart) | In-memory (captured in snapshots) | In-memory |
+| Global `epoch` counter | Starts at `0` on restart | Recovered (`MAX(epoch)` from history/snapshots) | Starts at `0` |
+
 ### 3.2 `runtime` (`crates/runtime`)
 
 - **Wasmtime engine (`WasmtimeEngine`):** compiles and caches `wasmtime::Module` by `ModuleId` (`Mutex<HashMap>`), instantiates a fresh `Instance` per transition, and enables `consume_fuel(true)`, `epoch_interruption(true)`, and `cranelift_nan_canonicalization(true)`.
@@ -257,6 +273,19 @@ Stdio JSON-RPC MCP server (`protocolVersion: "2024-11-05"`) exposing 18 tools ov
 6. Build unsigned `Receipt` and persist to `AuditLog`.
 
 ### 4.2 Tick / epoch mode (`POST /tick`)
+
+```mermaid
+flowchart TD
+    Lock["Try acquire tick_lock (423 if busy)"] --> Epoch["Increment global epoch + snapshot scenarios"]
+    Epoch --> Flood["Apply MailboxFlood scenarios (max 10,000)"]
+    Flood --> Topo["Kahn topological_order (409 on cycle)"]
+    Topo --> Loop["For each cell: CellSuspend -> try_claim_running -> CellFault"]
+    Loop --> Wasm["Drain mailbox + FuelReduction + Wasmtime execute"]
+    Wasm --> Commit["Enforce state_permissions / StateWriteGuard + commit patch"]
+    Commit --> Route["Route emitted messages (roles, edge, capacity, policy, rate limit, MessageDrop)"]
+    Route --> Audit["DependsOn suspension + record Receipt & Merkle AuditRecord"]
+    Audit --> Hist["Append TickEpochRecord to tick_history"]
+```
 
 1. Acquire `tick_lock` non-blockingly (`423 Locked` if held).
 2. Increment global `epoch` and snapshot active failure scenarios.

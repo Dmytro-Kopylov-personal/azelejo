@@ -1,6 +1,25 @@
 # Quickstart — Build and Run Your First Cell
 
-This guide walks from zero to a running cell in about 5 minutes: compile a minimal WASM module, upload it, create a cell, run a tick, and inspect the execution receipt using `curl`.
+This guide covers both the **30-second zero-setup demos** and the full `wat2wasm` + `curl` HTTP walkthrough.
+
+---
+
+## 0. The 30-second zero-setup path
+
+Want to see cells ticking, receipts hashing, and graphs lighting up without installing `wat2wasm` or exporting auth tokens? Run any of these directly from the repo root:
+
+```bash
+# 5x5 WASM DAG ticking 7 epochs and verifying a 7-link Merkle audit chain:
+cargo run -p epoch-grid
+
+# Loads compiled cell-modules/counter-rs WASM (or inline WAT fallback) and ticks 3 epochs:
+cargo run -p standalone-cell
+
+# Interactive 3D browser visualizer on http://localhost:7777 (unauthenticated local demo):
+TOPOLOGY=assembly-line:3 cargo run -p viz-3d
+```
+
+Ready to drive the HTTP API directly? Keep reading.
 
 ---
 

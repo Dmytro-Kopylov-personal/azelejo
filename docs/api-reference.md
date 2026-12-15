@@ -12,7 +12,7 @@ When running the `azulejos` binary (`cargo run -p control-plane`):
 | `AZULEJOS_ADDR` | No | `127.0.0.1:3000` | Bind address |
 | `AZULEJOS_DB` | No | `azulejos.db` | SQLite database path (`WAL` mode, 5s busy timeout) |
 
-> **Note:** The `examples/viz-3d` demo embeds an unauthenticated control-plane on `http://localhost:7777` (override with `PORT`). The curl examples below use `BASE_URL=http://127.0.0.1:3000` and `$AZULEJOS_AUTH_TOKEN`.
+> **Note:** The `examples/viz-3d` demo embeds an unauthenticated control-plane on `http://localhost:7777` (override with `PORT`). The curl examples below use `BASE_URL=http://127.0.0.1:3000` and `$AZULEJOS_AUTH_TOKEN`. See [Persistence matrix](./architecture.md#persistence-matrix) for which subsystems persist to `AZULEJOS_DB` vs remain in-memory across restarts of the `azulejos` binary.
 
 ---
 
