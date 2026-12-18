@@ -1,12 +1,12 @@
 # Quickstart — Build and Run Your First Cell
 
-This guide covers both the **30-second zero-setup demos** and the full `wat2wasm` + `curl` HTTP walkthrough.
+This guide covers both zero-setup in-process demos and a full `wat2wasm` + `curl` walkthrough against the HTTP control plane.
 
 ---
 
-## 0. The 30-second zero-setup path
+## 0. Zero-setup in-process demos
 
-Want to see cells ticking, receipts hashing, and graphs lighting up without installing `wat2wasm` or exporting auth tokens? Run any of these directly from the repo root:
+To see cells ticking, receipts verifying, and topologies running without installing `wat2wasm` or starting a server, run any of these from the repository root:
 
 ```bash
 # 5x5 WASM DAG ticking 7 epochs and verifying a 7-link Merkle audit chain:
@@ -19,7 +19,7 @@ cargo run -p standalone-cell
 TOPOLOGY=assembly-line:3 cargo run -p viz-3d
 ```
 
-Ready to drive the HTTP API directly? Keep reading.
+To drive the HTTP API directly with a compiled WASM module, continue below.
 
 ---
 
@@ -30,9 +30,9 @@ Ready to drive the HTTP API directly? Keep reading.
 
 ---
 
-## 1. Start the control-plane
+## 1. Start the control plane
 
-### Option A — Bare control-plane server (`azulejos`)
+### Option A — Standalone control-plane server (`azulejos`)
 
 ```bash
 export AZULEJOS_AUTH_TOKEN=dev-local-token

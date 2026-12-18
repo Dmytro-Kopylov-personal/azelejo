@@ -1,6 +1,6 @@
-# Azulejos — Experiments & Unhinged Extension Ideas
+# Azulejos — Experiments & Extension Ideas
 
-Azulejos is already an experimental sandbox without a strict commercial agenda — here are six weird, fun, and surprisingly practical experiments you can build right on top of its cellular graph runtime.
+Six concrete experiments and extensions that build directly on Azulejos's deterministic cellular graph runtime.
 
 ---
 

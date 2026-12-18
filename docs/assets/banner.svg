@@ -121,12 +121,12 @@
     </g>
   </g>
 
-  <!-- Title & Mad-Science Tagline -->
+  <!-- Title & Tagline -->
   <g transform="translate(295, 78)">
     <text x="0" y="0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" letter-spacing="3.5" fill="#22d3ee">EXPERIMENTAL CELLULAR GRAPH RUNTIME // RUST + WASMTIME</text>
     <text x="0" y="66" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="66" font-weight="900" letter-spacing="5" fill="url(#titleGrad)">AZULEJOS</text>
-    <text x="2" y="104" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="18" fill="#cbd5e1">Tiny WASM cells trapped in a deterministic graph, wired with policies, chaos injection,</text>
-    <text x="2" y="128" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="18" fill="#94a3b8">Merkle-chained receipts, 3 visualizers, and an MCP server — because why not.</text>
+    <text x="2" y="104" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="18" fill="#cbd5e1">Isolated zero-import WASM cells in a deterministic typed graph — with explicit</text>
+    <text x="2" y="128" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="18" fill="#94a3b8">policies, epoch replay, fault simulation, Merkle audit chains, and an MCP server.</text>
 
     <!-- Pill tags -->
     <g transform="translate(0, 148)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">
@@ -140,7 +140,7 @@
       <text x="334" y="17" text-anchor="middle" fill="#6ee7b7">MERKLE RECEIPTS</text>
 
       <rect x="412" y="0" width="124" height="26" rx="13" fill="#0f172a" stroke="#fbbf24" stroke-opacity="0.5"/>
-      <text x="474" y="17" text-anchor="middle" fill="#fde68a">CHAOS DIFF-RUN</text>
+      <text x="474" y="17" text-anchor="middle" fill="#fde68a">FAULT DIFF-RUN</text>
 
       <rect x="546" y="0" width="112" height="26" rx="13" fill="#0f172a" stroke="#818cf8" stroke-opacity="0.5"/>
       <text x="602" y="17" text-anchor="middle" fill="#c7d2fe">3D + TUI + MCP</text>

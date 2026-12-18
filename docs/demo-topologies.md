@@ -4,7 +4,7 @@ Both interactive visualizers (`examples/viz-3d` and `examples/viz-terminal`) con
 
 <p align="center">
   <img src="./assets/epoch-tick-wave.gif" alt="Canonical Topological Epoch Wave" width="48%"/>
-  <img src="./assets/chaos-diff-run.gif" alt="Chaos Diff-Run Baseline vs Variant" width="48%"/>
+  <img src="./assets/chaos-diff-run.gif" alt="Differential Run Baseline vs Fault Variant" width="48%"/>
 </p>
 
 ---

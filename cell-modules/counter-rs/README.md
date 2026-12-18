@@ -3,7 +3,7 @@
 A dynamic Azulejos cell module written in Rust, compiled to `wasm32-unknown-unknown`.
 
 Unlike `counter.wat` (which returns a hardcoded output), this module **reads the
-current `state["count"]` value** from the WasmInput the host injects and emits a
+current `state["count"]` value** from the `WasmInput` the host injects and emits a
 meaningful log line with the before/after values.
 
 ## Build
@@ -41,8 +41,8 @@ cargo run -p standalone-cell
 
 | Export   | Signature              | Description                                      |
 |----------|------------------------|--------------------------------------------------|
-| `memory` | `(memory 2)`           | Linear memory; host reads/writes through this    |
-| `alloc`  | `(i32) → i32`          | Returns pointer to scratch buffer for WasmInput  |
+| `memory` | exported linear memory | Shared address space for host↔module I/O |
+| `alloc`  | `(i32) → i32`          | Returns pointer to scratch buffer for `WasmInput` |
 | `run`    | `(i32, i32) → i64`     | Execute transition; returns packed `(ptr, len)`  |
 
 See [`src/lib.rs`](src/lib.rs) for full inline documentation.

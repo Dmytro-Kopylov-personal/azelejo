@@ -1,6 +1,6 @@
 # cell-modules
 
-Standalone Azulejos WASM cell module examples ready to compile and upload to any Azulejos control-plane.
+Standalone Azulejos WASM cell module examples ready to compile and upload to an Azulejos control plane.
 
 ## What's here
 
@@ -37,14 +37,14 @@ cargo build --release --target wasm32-unknown-unknown
 
 ## Uploading and running
 
-With the control-plane running (`AZULEJOS_AUTH_TOKEN=dev-local-token cargo run -p control-plane` on `http://127.0.0.1:3000`):
+With the control plane running (`AZULEJOS_AUTH_TOKEN=dev-local-token cargo run -p control-plane` on `http://127.0.0.1:3000`):
 
 ```bash
 AUTH="Authorization: Bearer dev-local-token"
 
 MODULE_ID=$(curl -s -X POST http://127.0.0.1:3000/modules \
   -H "$AUTH" \
-  -H "Content-Type: application/octet-stream" \
+  -H "Content-Type: application/wasm" \
   --data-binary @counter.wasm | jq -r '.module_id')
 
 curl -s -X POST http://127.0.0.1:3000/cells \

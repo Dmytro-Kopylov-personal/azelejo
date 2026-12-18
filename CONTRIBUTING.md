@@ -26,7 +26,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Scope
 
-This project is an **early prototype / research** codebase. Contributions that clarify execution semantics, shrink the runtime, improve observability, or add small illustrative examples are welcome.
+Azulejos is an **early research prototype**. Contributions that clarify execution semantics, shrink the runtime, improve observability, or add small illustrative examples are welcome.
 
 Please avoid large framework integrations, speculative distributed-systems features, or production-hardening changes before the core model is stable. The [README non-goals section](README.md#non-goals) explains what is intentionally out of scope for v0.
 

@@ -9,13 +9,13 @@
 
 ---
 
-## What is this?
+## Overview
 
-> *Azulejos* (Portuguese/Spanish for glazed mosaic tiles) is an experimental **deterministic cellular graph runtime** written in Rust — an over-engineered sandbox born out of curiosity with **no grand commercial purpose**, just a stubborn urge to see what happens when you trap tiny WebAssembly programs inside a strict graph and watch them tick.
+> ***Azulejos*** *(Portuguese/Spanish for glazed ceramic tilework)* is an experimental **deterministic cellular graph runtime** written in Rust. It explores an execution model where isolated, zero-import WebAssembly (WASM) modules act as cells wired into a typed graph and evolve solely through explicit, auditable state transitions.
 
-Each **cell** is a zero-import WASM module with its own versioned JSON state (`BTreeMap`), an immutable-per-transition policy, a graph role (`Worker`, `Supervisor`, `Gateway`, `Sensor`, `Actuator`), and a bounded mailbox. Cells **never** share memory or read peer state directly. Instead, they evolve through explicit transitions (`POST /tick` or `POST /cells/:id/invoke`), pass messages across typed graph edges, produce **content-addressed execution receipts** (unsigned in v0, chained into a per-cell SHA-256 Merkle audit log), and let you rewind time, inject chaos, diff parallel universes, and watch the whole thing in **3D, a terminal TUI, or a web flight recorder**.
+Each **cell** pairs a zero-import WASM module with its own versioned JSON state (`BTreeMap`), a content-addressed policy, a graph role (`Worker`, `Supervisor`, `Gateway`, `Sensor`, `Actuator`), and a bounded mailbox. Cells never share memory or read peer state directly. Instead, they advance through explicit transitions (`POST /tick` or `POST /cells/:id/invoke`), exchange messages over typed graph edges, and emit **content-addressed execution receipts** (unsigned in v0) recorded alongside a per-cell SHA-256 Merkle audit chain. Built on that core loop are full state snapshots, deterministic replay, policy dry-runs, fault injection, differential branch runs, invariant checks, an MCP server, and three interactive visualizers (3D web, terminal TUI, and a browser flight recorder).
 
-It is unapologetically an **early prototype / research playground** (`v0.1.0`) — not a hardened multi-tenant production platform.
+Azulejos (`v0.1.0`) is an **early research prototype** built to explore deterministic cellular execution, policy governance, and failure simulation — not a hardened multi-tenant production platform.
 
 ---
 
@@ -25,13 +25,13 @@ It is unapologetically an **early prototype / research playground** (`v0.1.0`) �
   <tr>
     <td width="50%" valign="top">
       <b>Canonical Epoch Waves &amp; Merkle Receipts</b><br/>
-      <code>POST /tick</code> executes every <code>Idle</code> cell in deterministic Kahn topological order (<code>BTreeSet&lt;(Uuid, NodeIndex)&gt;</code>) and links every receipt into a SHA-256 Merkle chain.<br/><br/>
+      <code>POST /tick</code> executes every <code>Idle</code> cell in canonical Kahn topological order (<code>BTreeSet&lt;(Uuid, NodeIndex)&gt;</code>) and records content-addressed receipts alongside a per-cell SHA-256 Merkle audit chain.<br/><br/>
       <img src="docs/assets/epoch-tick-wave.gif" alt="Canonical Topological Epoch Wave and Receipt Telemetry"/>
     </td>
     <td width="50%" valign="top">
-      <b>Chaos Injection &amp; Parallel Universe Diffs</b><br/>
-      <code>POST /diff-run</code> forks a snapshot into two isolated in-memory runtimes, injects <code>CellFault</code> / <code>MessageDrop</code> / policy overrides, and verifies invariants with zero mutation to live state.<br/><br/>
-      <img src="docs/assets/chaos-diff-run.gif" alt="Chaos Diff-Run Baseline vs Variant"/>
+      <b>Fault Injection &amp; Differential Runs</b><br/>
+      <code>POST /diff-run</code> restores a snapshot into two isolated in-memory runtime branches, applies failure scenarios (<code>CellFault</code>, <code>MessageDrop</code>, etc.) or policy overrides to the variant, and reports per-epoch diffs without mutating live state.<br/><br/>
+      <img src="docs/assets/chaos-diff-run.gif" alt="Differential Run Baseline vs Fault Variant"/>
     </td>
   </tr>
 </table>
@@ -43,11 +43,11 @@ It is unapologetically an **early prototype / research playground** (`v0.1.0`) �
 
 ---
 
-## Quick start (zero setup to full server)
+## Quick start
 
 Requires **Rust 1.95+** (see [`rust-toolchain.toml`](rust-toolchain.toml)).
 
-### 1. Instant gratification — zero-prerequisite in-process demos
+### 1. Zero-prerequisite in-process demos
 
 No server, no database setup, no `wat2wasm` needed:
 
@@ -71,7 +71,7 @@ TOPOLOGY=grid:4x4 cargo run -p viz-terminal
 
 Supports `grid[:RxC]`, `ring[:N]`, `star[:N]`, `chain[:N]`, `pipeline[:N]` (`viz-3d` only), `watchdog[:N]`, and `assembly-line[:N]`. See [docs/demo-topologies.md](docs/demo-topologies.md).
 
-### 3. Bare control-plane HTTP server (`azulejos`)
+### 3. Standalone control-plane HTTP server (`azulejos`)
 
 ```bash
 export AZULEJOS_AUTH_TOKEN=dev-local-token
@@ -117,7 +117,7 @@ flowchart LR
 
 | Guide | What's inside |
 |---|---|
-| [docs/quickstart.md](docs/quickstart.md) | 30-second zero-setup demos + full `wat2wasm` / `curl` / receipt walkthrough |
+| [docs/quickstart.md](docs/quickstart.md) | Zero-setup in-process demos + full `wat2wasm` / `curl` / receipt walkthrough |
 | [docs/demo-topologies.md](docs/demo-topologies.md) | All implemented `TOPOLOGY=` presets for `viz-3d` and `viz-terminal` |
 
 ### Core guides
@@ -134,10 +134,10 @@ flowchart LR
 
 | Guide | What's inside |
 |---|---|
-| [docs/api-reference.md](docs/api-reference.md) | Complete HTTP API reference — all 40 live routes, schemas, and status codes |
+| [docs/api-reference.md](docs/api-reference.md) | Complete HTTP API reference — all 43 live routes, schemas, and status codes |
 | [docs/architecture.md](docs/architecture.md) | As-built architecture, SQLite schemas, persistence matrix, execution flows, trust model |
 | [docs/roadmap.md](docs/roadmap.md) | What is built today (Phases I–III) vs long-term research (Phase IV) |
-| [docs/project-ideas.md](docs/project-ideas.md) | Weird and ambitious experiments you can build on top of Azulejos |
+| [docs/project-ideas.md](docs/project-ideas.md) | Concrete experiments and extensions you can build on top of Azulejos |
 
 ---
 
@@ -189,7 +189,7 @@ Example MCP client config:
 
 - **Direct invocation (`POST /cells/:id/invoke`)** — atomically claims an `Idle` cell as `Running`, executes its WASM module with an optional base64 payload, enforces `state_permissions` / `state_key_permissions` / `StateWriteGuard`, commits the state patch with optimistic revision checking, resets to `Idle`, and writes an unsigned content-addressed receipt.
 - **Tick / epoch mode (`POST /tick`)** — serialized by `tick_lock` (`423 Locked` on concurrent tick). Increments the global epoch counter, drains mailboxes, and executes all `Idle` cells in canonical topological order (Kahn's algorithm tie-broken by `CellId` UUID; cyclic graphs return `409 Conflict`). Validates and routes emitted messages against roles, active graph edges, mailbox capacity, channel policies, rate limits, and active failure scenarios.
-- **Time travel, simulation & chaos** — `POST /snapshots` captures epoch, cells, states, graph nodes/edges, and mailboxes; `POST /snapshots/:id/restore` and `POST /replay` rewind and re-execute deterministically; `POST /simulate` dry-runs policy variants; `POST /diff-run` races baseline vs scenario/policy-override branches in isolated in-memory runtimes; `/scenarios` and `/invariants` inject faults and assert post-run invariants.
+- **Snapshots, replay & fault simulation** — `POST /snapshots` captures epoch, cells, states, graph nodes/edges, and mailboxes; `POST /snapshots/:id/restore` and `POST /replay` restore and re-execute deterministically; `POST /simulate` dry-runs policy variants; `POST /diff-run` compares baseline vs scenario/policy-override branches in isolated in-memory runtimes; `/scenarios` and `/invariants` inject failure scenarios and check execution invariants.
 - **Reactive cell executor (`crates/cell-executor`)** — currently a compile-time stub. Background wake-on-message tasks are not wired in v0; queued messages are consumed on `POST /tick`.
 
 ---

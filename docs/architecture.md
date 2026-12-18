@@ -172,15 +172,15 @@ pub struct Receipt {
 Dependency invariant: `control-plane` coordinates all domain crates; `azulejos-mcp` embeds `control-plane`; `azulejos-core` has zero internal crate dependencies; peer domain crates do not depend on each other.
 
 ```text
-┌──────────────────────────────────────────────────────────┐
-│                 control-plane (Axum HTTP)                │
-│    routes, bearer auth, tick/snapshot/sim/diff-run/UI    │
-└───┬──────────┬──────────┬──────────┬──────────┬──────────┘
-    │          │          │          │          │
-    ▼          ▼          ▼          ▼          ▼
- runtime   state-store  graph    messaging    policy     audit
-(Wasmtime)  (SQLite)  (SQLite+  (in-process  (rules &  (SQLite
-                      petgraph)  VecDeque)    caps)    Merkle)
+┌───────────────────────────────────────────────────────────────────┐
+│                     control-plane (Axum HTTP)                     │
+│       routes, bearer auth, tick/snapshot/sim/diff-run/UI          │
+└───┬───────────┬──────────┬───────────┬──────────┬───────────┬─────┘
+    │           │          │           │          │           │
+    ▼           ▼          ▼           ▼          ▼           ▼
+ runtime   state-store   graph     messaging    policy      audit
+(Wasmtime)  (SQLite)   (SQLite+   (in-process  (rules &   (SQLite
+                       petgraph)   VecDeque)    caps)      Merkle)
 ```
 
 ### 3.1 `control-plane` (`crates/control-plane`)
