@@ -12,7 +12,7 @@ When running the `azulejos` binary (`cargo run -p control-plane`):
 | `AZULEJOS_ADDR` | No | `127.0.0.1:3000` | Bind address |
 | `AZULEJOS_DB` | No | `azulejos.db` | SQLite database path (`WAL` mode, 5s busy timeout) |
 
-> **Note:** The `examples/viz-3d` demo embeds an unauthenticated control-plane on `http://localhost:7777` (override with `PORT`). The curl examples below use `BASE_URL=http://127.0.0.1:3000` and `$AZULEJOS_AUTH_TOKEN`. See [Persistence matrix](./architecture.md#persistence-matrix) for which subsystems persist to `AZULEJOS_DB` vs remain in-memory across restarts of the `azulejos` binary.
+> **Note:** The `examples/viz-3d` demo embeds an unauthenticated control-plane at `http://localhost:7777/api` (override port with `PORT`; `/` serves the 3D UI). The curl examples below use `BASE_URL=http://127.0.0.1:3000` and `$AZULEJOS_AUTH_TOKEN`. See [Persistence matrix](./architecture.md#persistence-matrix) for which subsystems persist to `AZULEJOS_DB` vs remain in-memory across restarts of the `azulejos` binary.
 
 ---
 
@@ -46,7 +46,7 @@ All `GET` routes are read-only and do not require authentication.
 | `POST` | `/cells/:id/invoke` | Bearer | Execute a direct transition |
 | `POST` | `/cells/:id/action` | Bearer | Supervisor action (`inspect`, `restart`, `terminate`) |
 | `POST` | `/cells/:id/suspend` | Bearer | Admin: suspend a cell |
-| `POST` | `/cells/:id/restart` | Bearer | Admin: restart a `Suspended` or `Failed` cell to `Idle` |
+| `POST` | `/cells/:id/restart` | Bearer | Admin: restart a non-`Terminated`, non-`Running` cell to `Idle` |
 | `POST` | `/cells/:id/terminate` | Bearer | Admin: terminate a cell (irreversible, idempotent) |
 | `POST` | `/graph/edges` | Bearer | Add a directed edge |
 | `GET` | `/graph/edges` | Public | List all active edges |
@@ -193,7 +193,7 @@ Replace a cell's policy from a `PolicySpec` (constraint fields only — no `id` 
 
 **Response** `200 OK`: updated `Policy` object.
 
-**Errors:** `400` (invalid UUID or spec), `404` (cell not found).
+**Errors:** `400` (invalid UUID or spec), `404` (cell not found), `409 Conflict` (cannot update policy of a `Terminated` cell).
 
 ### `GET /cells/:id/state`
 
@@ -298,7 +298,7 @@ Valid `action` values: `"inspect"`, `"restart"`, `"terminate"`.
 - `restart`: `{ "result": "restarted", "target": "..." }`
 - `terminate`: `{ "result": "terminated", "target": "..." }`
 
-**Errors:** `400` (invalid UUID or unknown action), `403` (caller is not `Supervisor` or `Supervisory` edge lacks `can_*` flag), `404` (cell or active `Supervisory` edge not found), `409` (`restart` on `Terminated` or `Running` target).
+**Errors:** `400` (invalid UUID or unknown action), `403` (caller is not `Supervisor` or `Supervisory` edge lacks `can_*` flag), `404` (cell or active `Supervisory` edge not found), `409` (supervisor is `Terminated`/`Suspended`, or `restart` on `Terminated`/`Running` target).
 
 ---
 
@@ -362,7 +362,7 @@ Validates roles (Actuators cannot send; Sensors cannot receive), target liveness
 
 **Response** `201 Created`: `{ "message_id": "882b1733-..." }`
 
-**Errors:** `403 Forbidden` (role restriction, missing/inactive route, or channel denied by sender/recipient policy), `404` (sender or recipient not found), `409 Conflict` (recipient is `Terminated`), `429 Too Many Requests` (recipient mailbox at `mailbox_capacity`).
+**Errors:** `403 Forbidden` (role restriction, missing/inactive route, or channel denied by sender/recipient policy), `404` (sender or recipient not found), `409 Conflict` (sender or recipient is `Terminated`), `429 Too Many Requests` (recipient mailbox at `mailbox_capacity`).
 
 ### `GET /cells/:id/mailbox`
 
@@ -396,7 +396,8 @@ Returns the `AuditRecord` for `transition_id`:
   "trace_id": "...",
   "event_type": "TransitionOk",
   "created_at": "2026-04-09T03:00:00Z",
-  "prev_record_digest": "..."
+  "prev_record_digest": "...",
+  "receipt_digest": "..."
 }
 ```
 
@@ -537,7 +538,7 @@ Non-destructive single-cell dry run comparing the cell's current policy (baselin
 }
 ```
 
-- `steps`: validated `1..=10` (default `1`); current implementation runs a single dry-run transition against the current snapshot state.
+- `steps`: validated `1..=10` (default `1`); simulates all `steps` consecutive epochs against an isolated snapshot of cell state and mailbox without mutating live state or audit records.
 
 **Response** `200 OK`:
 
@@ -560,7 +561,7 @@ Non-destructive single-cell dry run comparing the cell's current policy (baselin
 
 ### `POST /diff-run`
 
-Non-destructively restores `snapshot_id` into two isolated in-memory runtime branches, runs `steps` (`1..=20`) ticks on baseline (unmodified) and variant (with optional registered `scenario_ids` and per-cell `policy_overrides`), and returns per-epoch diffs.
+Non-destructively restores `snapshot_id` into two isolated in-memory runtime branches (enforcing state write policy, `StateWriteGuard`, roles, graph routing, channel policies, rate limits, `MailboxFlood`, and bounded mailboxes), runs `steps` (`1..=20`) ticks on baseline (unmodified) and variant (with optional registered `scenario_ids` and per-cell `policy_overrides`), and returns per-epoch diffs.
 
 ```json
 {

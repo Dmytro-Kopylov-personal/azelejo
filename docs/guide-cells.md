@@ -104,10 +104,14 @@ A cell's policy is content-addressed (`digest = SHA-256(JSON(PolicySpec))`). Pol
 
 ### Channel permission precedence (`crates/policy/src/engine.rs`)
 
-1. Matching entry in `channel_capabilities` (`can_send` / `can_receive`) — wins if present
-2. `PolicyRule::ChannelDeny { channel }` — explicit deny
+1. `PolicyRule::ChannelDeny { channel }` — explicit deny overrides capabilities and allows
+2. Matching entries in `channel_capabilities` (`can_send` / `can_receive`) — combined with logical AND (deny wins across duplicates)
 3. `PolicyRule::ChannelAllow { channel }` — explicit allow
 4. `allowed_channels` — empty allows all; non-empty requires membership
+
+### `StateWriteGuard` semantics
+
+`PolicyRule::StateWriteGuard { key, max_value }` is evaluated **post-patch** (`policy::engine::check_state_patch`): a patch is rejected if the resulting value of `key` is an `Int > max_value` or a non-`Int` type, while `Delete` and decrements back into range are permitted.
 
 ### Custom policy in Rust
 

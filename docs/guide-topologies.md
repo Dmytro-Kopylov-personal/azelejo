@@ -56,11 +56,11 @@ Grants a `Supervisor` cell (`from`) management permissions over a target cell (`
 Before a message from `A` to `B` on channel `C` is delivered (`POST /messages` or tick routing), the control plane verifies:
 
 1. **Roles:** `A` is not an `Actuator`, and `B` is not a `Sensor`.
-2. **Liveness (`POST /messages`):** `B` is not `Terminated`.
+2. **Liveness:** `B` is not `Terminated` (and `A` is not `Terminated` on `POST /messages`).
 3. **Graph route:** An active `MessageChannel` edge permits `A → B` on channel `C` (respecting `Unidirectional` vs `Bidirectional`).
-4. **Mailbox capacity:** `B`'s current mailbox length is strictly less than `B.policy.mailbox_capacity` (`429 Too Many Requests` on `POST /messages`; `DropReason::MailboxFull` on tick).
-5. **Channel policy:** Both `check_channel_send(A.policy, C)` and `check_channel_receive(B.policy, C)` permit `C` (precedence: `channel_capabilities` > `ChannelDeny` > `ChannelAllow` > `allowed_channels`, where empty `allowed_channels` is permissive).
-6. **Tick-only checks:** `PolicyRule::ChannelRateLimit` and active `MessageDrop` failure scenarios.
+4. **Channel policy:** Both `check_channel_send(A.policy, C)` and `check_channel_receive(B.policy, C)` permit `C` (precedence: `ChannelDeny` > `channel_capabilities` (deny wins) > `ChannelAllow` > `allowed_channels`, where empty `allowed_channels` is permissive).
+5. **Tick-only checks:** `PolicyRule::ChannelRateLimit` and active `MessageDrop` failure scenarios.
+6. **Atomic bounded mailbox capacity:** `publish_bounded` verifies `mailbox_len < B.policy.mailbox_capacity` under the mailbox write lock (`429 Too Many Requests` on `POST /messages`; `DropReason::MailboxFull` on tick).
 
 ---
 

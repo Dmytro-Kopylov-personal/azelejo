@@ -12,7 +12,7 @@ Each cell owns a versioned, content-addressed state document: `BTreeMap<String, 
 |---|---|---|
 | `Bool(bool)` | `true` / `false` | Checked before `Int` |
 | `Int(i64)` | `42`, `-7` | Checked before `Float` |
-| `Float(f64)` | `3.14`, `1e10` | Matches remaining JSON numbers |
+| `Float(f64)` | `3.14`, `1e10` | Matches remaining JSON numbers; non-finite values (`NaN`, `±Infinity`) are rejected and `-0.0` is normalized to `0.0` |
 | `Text(String)` | `"hello"` | UTF-8 string (use base64 for raw bytes) |
 | `List(Vec<StateValue>)` | `[1, "a", true]` | Heterogeneous |
 | `Map(BTreeMap<String, StateValue>)` | `{"x": 1, "y": 2}` | Sorted keys (`BTreeMap`) |
@@ -153,6 +153,11 @@ You can obtain each committed `patch`, `digest_before`, and `digest_after` from 
 
 - Direct invocation (`POST /cells/:id/invoke`): `SHA-256(raw_payload_bytes)` (empty bytes → `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`).
 - Tick (`POST /tick`): `SHA-256('{"epoch":N}')`.
+
+### 4. Verify `output_digest` and `AuditRecord.receipt_digest`
+
+- `output_digest` is `SHA-256` of the canonical emitted-message projection (`[{from, to, channel_id, payload, headers}, ...]`), excluding per-run UUIDs and wall-clock timestamps (empty array → `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`).
+- Each `AuditRecord` returned by `GET /transitions/:id` stores `receipt_digest = SHA-256(JSON(Receipt))`, binding the receipt into the per-cell `prev_record_digest` Merkle chain.
 
 ---
 

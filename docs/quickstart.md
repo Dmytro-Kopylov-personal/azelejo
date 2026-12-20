@@ -54,7 +54,7 @@ cargo run -p viz-3d
 # Server ready -> http://localhost:7777
 ```
 
-With Option B, use `BASE_URL=http://localhost:7777` and omit `-H "$AUTH_HEADER"`.
+With Option B, use `BASE_URL=http://localhost:7777/api` and omit `-H "$AUTH_HEADER"` (`http://localhost:7777` serves the 3D UI, while the embedded control-plane API is mounted at `/api`).
 
 ---
 

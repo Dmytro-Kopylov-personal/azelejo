@@ -167,7 +167,7 @@ cargo run -p azulejos-mcp
 | Ticks & Snapshots | `tick_once`, `tick_history_get`, `snapshot_take`, `snapshot_list`, `snapshot_get` |
 | Audit & Docs | `transition_get`, `transition_receipt`, `docs_get` (`quickstart` \| `wasm_modules` \| `determinism`) |
 
-HTTP-backed tools return `{ "http_status": <code>, "body": <json> }`; validation or protocol errors return `{ "error": "..." }`.
+HTTP-backed tools return `{ "http_status": <code>, "body": <json> }` (setting MCP `isError: true` when `http_status >= 400`); validation or protocol errors return `{ "error": "..." }` with `isError: true`.
 
 Example MCP client config:
 
@@ -188,7 +188,7 @@ Example MCP client config:
 ## Execution model
 
 - **Direct invocation (`POST /cells/:id/invoke`)** — atomically claims an `Idle` cell as `Running`, executes its WASM module with an optional base64 payload, enforces `state_permissions` / `state_key_permissions` / `StateWriteGuard`, commits the state patch with optimistic revision checking, resets to `Idle`, and writes an unsigned content-addressed receipt.
-- **Tick / epoch mode (`POST /tick`)** — serialized by `tick_lock` (`423 Locked` on concurrent tick). Increments the global epoch counter, drains mailboxes, and executes all `Idle` cells in canonical topological order (Kahn's algorithm tie-broken by `CellId` UUID; cyclic graphs return `409 Conflict`). Validates and routes emitted messages against roles, active graph edges, mailbox capacity, channel policies, rate limits, and active failure scenarios.
+- **Tick / epoch mode (`POST /tick`)** — serialized by `tick_lock` (`423 Locked` on concurrent tick). Validates the DAG (`409 Conflict` on cycle before incrementing the epoch), increments the global epoch counter, drains mailboxes, and executes all `Idle` cells in canonical topological order (Kahn's algorithm tie-broken by `CellId` UUID). Validates and routes emitted messages against roles, active graph edges, `Terminated` recipient check, atomic bounded mailbox capacity, channel policies, rate limits, and active failure scenarios.
 - **Snapshots, replay & fault simulation** — `POST /snapshots` captures epoch, cells, states, graph nodes/edges, and mailboxes; `POST /snapshots/:id/restore` and `POST /replay` restore and re-execute deterministically; `POST /simulate` dry-runs policy variants; `POST /diff-run` compares baseline vs scenario/policy-override branches in isolated in-memory runtimes; `/scenarios` and `/invariants` inject failure scenarios and check execution invariants.
 - **Reactive cell executor (`crates/cell-executor`)** — currently a compile-time stub. Background wake-on-message tasks are not wired in v0; queued messages are consumed on `POST /tick`.
 
@@ -196,9 +196,9 @@ Example MCP client config:
 
 ## Trust model (v0)
 
-- **Content-addressed modules:** `ModuleId = SHA-256(wasm_bytes)`. Upload-time and execution-time guards reject **all** host imports (including WASI); Cranelift NaN canonicalization and table growth limits (`10_000` elements) are enabled.
+- **Content-addressed modules:** `ModuleId = SHA-256(wasm_bytes)`. Upload-time and execution-time guards enforce the same deterministic Wasmtime config: reject **all** host imports (including WASI), disable `wasm_threads`, `wasm_relaxed_simd`, and `wasm_multi_memory`, enable Cranelift NaN canonicalization, cap `instances=1`, `memories=1`, `tables=4`, cumulative table elements (`10_000`), module cache (`256`), and `WasmOutput` item counts (`ops<=1024`, `logs<=256`, `messages<=256`).
 - **Canonical policy digests:** `Policy.digest = SHA-256(JSON(PolicySpec))` is recomputed server-side on cell creation and policy updates.
-- **Unsigned receipts & Merkle audit chain:** every transition records an **unsigned** `Receipt` (`module_id`, `policy_digest`, `input_digest`, `state_before_digest`, `state_after_digest`, `output_digest`, `status`, `message_outcomes`, `timestamp`) and an `AuditRecord` chained via `prev_record_digest`. Cryptographic signing and remote attestation are explicitly out of scope for v0.
+- **Unsigned receipts & Merkle audit chain:** every transition records an **unsigned** `Receipt` (`module_id`, `policy_digest`, `input_digest`, `state_before_digest`, `state_after_digest`, deterministic `output_digest`, `status`, `message_outcomes`, `timestamp`) and an `AuditRecord` containing `receipt_digest` chained via `prev_record_digest`. Cryptographic signing and remote attestation are explicitly out of scope for v0.
 
 ---
 
@@ -226,7 +226,7 @@ azelejo/
 │   ├── runtime/               # Wasmtime engine, fuel/memory/table/epoch-time limits, module store, determinism check
 │   ├── state-store/           # SQLite & in-memory cell registry and versioned KV state store
 │   ├── graph/                 # SQLite persistence + petgraph StableDiGraph index + canonical Kahn topo-sort
-│   ├── messaging/             # In-process per-cell mailboxes (RwLock<HashMap<CellId, VecDeque<Message>>>)
+│   ├── messaging/             # In-process bounded per-cell mailboxes (RwLock<HashMap<CellId, VecDeque<Message>>>)
 │   ├── cell-executor/         # Stub reserved for future reactive per-cell waker tasks
 │   ├── policy/                # Channel capability/rule evaluation and PolicyRule checks
 │   ├── audit/                 # SQLite & in-memory append-only Merkle-chained audit records and receipts

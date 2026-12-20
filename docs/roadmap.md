@@ -26,15 +26,15 @@ The v0 codebase validates the core runtime loop: isolated WASM cells under Wasmt
 
 - **Policy rules & capabilities:** `PolicyRule` (`ChannelRateLimit`, `StateWriteGuard`, `ChannelAllow`, `ChannelDeny`), `ChannelCapability` (`can_send`/`can_receive`), and `StateKeyPermission` per-key overrides.
 - **Dynamic policy updates & lifecycle admin:** `GET/PUT /cells/:id/policy`, `POST /cells/:id/suspend`, `restart`, `terminate`, and `POST /cells/:id/action` for supervisors.
-- **Policy simulation:** `POST /simulate` dry-runs baseline vs variant `PolicySpec` for a cell without mutating state.
-- **Remaining in Phase II:** multi-step stateful progression in `POST /simulate` (currently validates `1..=10` and runs 1 dry-run transition) and topology-aware policy predicates.
+- **Policy simulation:** `POST /simulate` dry-runs `1..=10` consecutive epochs under baseline vs variant `PolicySpec` against an isolated snapshot without mutating live state.
+- **Remaining in Phase II:** topology-aware policy predicates and cross-cell multi-actor simulation in `POST /simulate`.
 
 ### Phase III — Simulation and Experimentation *(Implemented in v0)*
 
 - **Failure injection:** `/scenarios` CRUD supporting `MessageDrop`, `CellFault`, `CellSuspend`, `MailboxFlood`, and `FuelReduction`.
-- **Differential execution:** `POST /diff-run` compares isolated baseline vs variant branches from a snapshot (`1..=20` ticks) with scenario injection and per-cell policy overrides.
+- **Differential execution:** `POST /diff-run` compares isolated baseline vs variant branches from a snapshot (`1..=20` ticks) with full policy, graph-routing, role, `MailboxFlood`, and scenario enforcement.
 - **Invariant toolkit:** `/invariants` CRUD and `POST /invariants/:id/check` supporting `NoDroppedMessages`, `StateKeyEquals`, and `CellNotTerminated`.
-- **Remaining in Phase III:** richer branch parity in `diff-run` (e.g. `MailboxFlood` and graph-route validation inside isolated branches) and additional invariant predicates.
+- **Remaining in Phase III:** additional invariant predicates and recording non-scenario drops in `TickEpochRecord.dropped_messages`.
 
 ### Phase IV — Trust, Reactive Execution & Distributed Semantics *(Planned / Research)*
 

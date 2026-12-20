@@ -188,8 +188,9 @@ Dependency invariant: `control-plane` coordinates all domain crates; `azulejos-m
 Exposes the complete HTTP API documented in [api-reference.md](./api-reference.md) plus the embedded Visual Flight Recorder at `GET /recorder`.
 
 Standalone binary (`azulejos`):
-- Opens SQLite at `AZULEJOS_DB` (default `azulejos.db`) with `journal_mode=WAL`, `synchronous=NORMAL`, and `busy_timeout=5s`.
-- Requires non-empty `AZULEJOS_AUTH_TOKEN` for all `POST`/`PUT`/`DELETE` routes (constant-time SHA-256 bearer comparison).
+- Opens SQLite at `AZULEJOS_DB` (default `azulejos.db`) with `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, and `busy_timeout=5s`.
+- Logs a warning if `AZULEJOS_ADDR` binds a non-loopback IP over plaintext HTTP.
+- Requires non-empty `AZULEJOS_AUTH_TOKEN` for all `POST`/`PUT`/`DELETE` routes (constant-time SHA-256 bearer comparison). Adds `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer` response headers.
 - Persists modules (`wasm_modules`), cells (`cells`), state (`state_kv`, `state_revisions`), graph (`graph_nodes`, `graph_edges`), and audit/receipts (`audit_records`, `receipts`) in SQLite.
 - Uses in-memory stores for snapshots, tick history, scenarios, invariants, and mailboxes (SQLite implementations `SqliteSnapshotStore`, `SqliteTickEpochHistory`, `SqliteScenarioStore`, `SqliteInvariantStore` also exist in `control-plane` and are wired in `azulejos-mcp` durable sandboxes).
 
@@ -211,10 +212,10 @@ Standalone binary (`azulejos`):
 
 ### 3.2 `runtime` (`crates/runtime`)
 
-- **Wasmtime engine (`WasmtimeEngine`):** compiles and caches `wasmtime::Module` by `ModuleId` (`Mutex<HashMap>`), instantiates a fresh `Instance` per transition, and enables `consume_fuel(true)`, `epoch_interruption(true)`, and `cranelift_nan_canonicalization(true)`.
-- **Limits:** enforces `fuel_limit`, `time_limit_ms` (via 10 ms background epoch ticker + outer `tokio::time::timeout`), `memory_limit_bytes` (via `ResourceLimiter` tracking total allocated bytes), table cap (`10_000` elements), and `WasmOutput` cap (`1 MiB`).
-- **Determinism (`determinism.rs`):** rejects WASI and all other host imports at upload time and before instantiation.
-- **Module stores:** `SqliteModuleStore` (`wasm_modules` table) and `InMemoryModuleStore`.
+- **Wasmtime engine (`WasmtimeEngine`):** compiles and caches `wasmtime::Module` by `ModuleId` (`Mutex<HashMap>`, bounded to `256` entries; determinism check runs before caching), instantiates a fresh `Instance` per transition, and enforces the shared deterministic config: `consume_fuel(true)`, `epoch_interruption(true)`, `cranelift_nan_canonicalization(true)`, `wasm_threads(false)`, `wasm_relaxed_simd(false)`, and `wasm_multi_memory(false)`.
+- **Limits:** enforces `fuel_limit`, `time_limit_ms` (via deadline-based 10 ms background epoch ticker whose guard lives inside the blocking task + outer `tokio::time::timeout`), `memory_limit_bytes` (via `ResourceLimiter` tracking allocated bytes and rolling back on `memory_grow_failed`), `instances=1`, `memories=1`, `tables=4`, cumulative table cap (`10_000` elements), null `alloc` rejection, `WasmOutput` byte cap (`1 MiB`), and item caps (`ops<=1024`, `logs<=256`, `messages<=256`).
+- **Determinism (`determinism.rs`):** shares `deterministic_wasmtime_config()` with `WasmtimeEngine` and rejects WASI and all other host imports at upload time and before instantiation.
+- **Module stores:** `SqliteModuleStore` (`wasm_modules` table) and `InMemoryModuleStore` (both verify `SHA-256(bytes) == module_id`).
 
 ### 3.3 `state-store` (`crates/state-store`)
 
@@ -231,25 +232,26 @@ SQLite schema (`crates/graph/src/schema.rs`):
 - `graph_nodes(cell_id TEXT PRIMARY KEY, role TEXT NOT NULL)`
 - `graph_edges(id TEXT PRIMARY KEY, from_cell TEXT, to_cell TEXT, kind_json TEXT, active INTEGER DEFAULT 1)`
 
-`SqlitePetgraphStore` mirrors active nodes/edges into an in-memory `StableDiGraph`. `topological_order` runs canonical Kahn's algorithm ordered by `CellId` UUID (`BTreeSet`), returning `AzulejosError::GraphCycle` on cyclic graphs.
+`SqlitePetgraphStore` mirrors active nodes/edges into an in-memory `StableDiGraph` under the same `conn` mutex used for SQLite commits (`BEGIN IMMEDIATE`), preventing split-lock desync. `topological_order` runs canonical Kahn's algorithm ordered by `CellId` UUID (`BTreeSet`), returning `AzulejosError::GraphCycle` on cyclic graphs.
 
 ### 3.5 `messaging` (`crates/messaging`)
 
-`InProcessMessaging` stores per-cell queues in `RwLock<HashMap<CellId, VecDeque<Message>>>`. Route validation, role checks, channel policy checks, and `mailbox_capacity` enforcement are performed by the control-plane handlers before enqueuing.
+`InProcessMessaging` stores per-cell queues in `RwLock<HashMap<CellId, VecDeque<Message>>>`, removes empty queues on drain, exposes atomic `publish_bounded(msg, capacity)`, and dumps/restores snapshots as canonical `BTreeMap<CellId, Vec<Message>>`. Route validation, role checks, and channel policy checks are performed by the control-plane handlers before enqueuing.
 
 ### 3.6 `policy` (`crates/policy`)
 
 `DefaultPolicyEngine` evaluates:
-- `check_channel_send` / `check_channel_receive` (`channel_capabilities` > `ChannelDeny` > `ChannelAllow` > `allowed_channels` with empty = permissive)
+- `check_channel_send` / `check_channel_receive` (`ChannelDeny` > `channel_capabilities` (deny wins across duplicates) > `ChannelAllow` > `allowed_channels` with empty = permissive)
 - `check_rules` (`ChannelRateLimit` and `StateWriteGuard`)
+- `check_state_patch` (enforces `state_key_permissions`, `state_permissions`, and post-patch `StateWriteGuard` including non-`Int` rejection)
 
 ### 3.7 `audit` (`crates/audit`)
 
 SQLite schema (`crates/audit/src/schema.rs`):
-- `audit_records(id, cell_id, transition_id, trace_id, event_type, payload_json, prev_record_digest, created_at)`
+- `audit_records(id, cell_id, transition_id [UNIQUE index], trace_id, event_type, payload_json, prev_record_digest, receipt_digest, created_at)`
 - `receipts(transition_id, cell_id, module_id, policy_digest, input_digest, output_digest, state_before_digest, state_after_digest, status, message_outcomes_json, timestamp)`
 
-`SqliteAuditLog::record_transition` writes both tables atomically inside a `BEGIN IMMEDIATE` transaction and links each cell's `prev_record_digest` to the previous row in insertion order (`ORDER BY rowid DESC LIMIT 1`).
+`SqliteAuditLog::record_transition` validates matching IDs, is idempotent on `transition_id`, writes both tables atomically inside a `BEGIN IMMEDIATE` transaction, stores `receipt_digest = SHA-256(JSON(receipt))`, and links each cell's `prev_record_digest` to the previous row in insertion order (`ORDER BY rowid DESC LIMIT 1`).
 
 ### 3.8 `cell-executor` (`crates/cell-executor`)
 
@@ -276,30 +278,30 @@ Stdio JSON-RPC MCP server (`protocolVersion: "2024-11-05"`) exposing 18 tools ov
 
 ```mermaid
 flowchart TD
-    Lock["Try acquire tick_lock (423 if busy)"] --> Epoch["Increment global epoch + snapshot scenarios"]
-    Epoch --> Flood["Apply MailboxFlood scenarios (max 10,000)"]
-    Flood --> Topo["Kahn topological_order (409 on cycle)"]
-    Topo --> Loop["For each cell: CellSuspend -> try_claim_running -> CellFault"]
+    Lock["Try acquire tick_lock (423 if busy)"] --> Topo["Kahn topological_order (409 on cycle)"]
+    Topo --> Epoch["Increment global epoch + snapshot scenarios"]
+    Epoch --> Flood["Apply MailboxFlood scenarios (max 10,000, bounded)"]
+    Flood --> Loop["For each cell: CellSuspend -> try_claim_running -> CellFault"]
     Loop --> Wasm["Drain mailbox + FuelReduction + Wasmtime execute"]
-    Wasm --> Commit["Enforce state_permissions / StateWriteGuard + commit patch"]
-    Commit --> Route["Route emitted messages (roles, edge, capacity, policy, rate limit, MessageDrop)"]
+    Wasm --> Commit["Enforce state_permissions / post-patch StateWriteGuard + commit"]
+    Commit --> Route["Route emitted messages (roles, edge, policy, rate limit, MessageDrop, bounded)"]
     Route --> Audit["DependsOn suspension + record Receipt & Merkle AuditRecord"]
     Audit --> Hist["Append TickEpochRecord to tick_history"]
 ```
 
 1. Acquire `tick_lock` non-blockingly (`423 Locked` if held).
-2. Increment global `epoch` and snapshot active failure scenarios.
-3. Apply one-shot `MailboxFlood` scenarios (bounded to `10_000` messages).
-4. Compute canonical topological order via `graph.topological_order()` (`409 Conflict` on cycle).
+2. Compute canonical topological order via `graph.topological_order()` (`409 Conflict` on cycle before incrementing epoch; fallback list sorted by `CellId`).
+3. Increment global `epoch` and snapshot active failure scenarios (sorted by `(created_epoch, id)`).
+4. Apply one-shot `MailboxFlood` scenarios (bounded to `10_000` messages and recipient `mailbox_capacity`, skipping `Sensor` and `Terminated` cells).
 5. For each cell:
    - Apply `CellSuspend` scenario (skipping `Terminated` cells).
    - Claim `Idle → Running` (non-`Idle` cells are skipped).
-   - Apply `CellFault` scenario if active.
+   - Apply `CellFault` scenario if active (triggers `DependsOn` suspension).
    - Drain mailbox (`consume_all`), apply `FuelReduction` factor if active, execute WASM with `TickPayload { epoch }`.
-   - Enforce state write policy + `StateWriteGuard`, commit patch on `Ok`, reset status to `Idle`.
-   - Route emitted messages (enforcing roles, graph edge, mailbox capacity, sender+receiver policies, `ChannelRateLimit`, `MessageDrop` scenarios), recording `MessageOutcome` per message.
-   - Propagate `DependsOn { lifecycle_coupled: true }` suspension on `TransitionStatus::Failed`.
-   - Persist unsigned `Receipt` and `AuditRecord` (skipped when called from `POST /replay` with `record_audit = false`).
+   - Enforce state write policy + post-patch `StateWriteGuard`, commit patch on `Ok`, release `Running → Idle` without overwriting concurrent `Terminated`/`Suspended`.
+   - Route emitted messages (enforcing roles, `Terminated` recipient check, graph edge, sender+receiver policies, `ChannelRateLimit`, `MessageDrop` scenarios, and atomic `publish_bounded`), recording `MessageOutcome` per message.
+   - Propagate `DependsOn { lifecycle_coupled: true }` suspension on failure (never suspending `Terminated` cells).
+   - Persist unsigned `Receipt` (with deterministic `canonical_emitted_digest`) and `AuditRecord` (with `receipt_digest`; skipped when called from `POST /replay` with `record_audit = false`).
 6. Append `TickEpochRecord` to `tick_history`.
 
 ---

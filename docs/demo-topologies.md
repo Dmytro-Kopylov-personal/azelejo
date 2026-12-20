@@ -18,8 +18,8 @@ Both interactive visualizers (`examples/viz-3d` and `examples/viz-terminal`) con
 | `star` or `star:N` | `6` | Yes | Yes | 1 `Gateway` hub with unidirectional `MessageChannel` edges to `N` `Worker` spokes |
 | `chain` or `chain:N` | `6` | Yes | Yes | `N` nodes in a linear sequence (`Gateway` head followed by `Worker` nodes) |
 | `pipeline` or `pipeline:N` | `5` | Yes | No | `Sensor` → `Worker` stage(s) → `Actuator` linear pipeline |
-| `watchdog` or `watchdog:N` | `3` | Yes | Yes | 1 `Supervisor` with `Supervisory` edges to `N` `Worker` cells |
-| `assembly-line` / `assembly_line[:N]` | `3` | Yes | Yes | `Sensor` → `N` `Worker` stages → `Actuator`, plus a `Supervisor` monitoring the middle stage |
+| `watchdog` or `watchdog:N` | `3` | Yes | Yes | 1 `Supervisor` (read-only logger module) with `Supervisory` edges to `N` `Worker` cells (min 2 workers), plus lifecycle-coupled `DependsOn` edges (`workers[i] → workers[0]`) |
+| `assembly-line` / `assembly_line[:N]` | `3` | Yes | Yes | `Sensor` → `N` `Worker` stages → `Actuator`, plus a read-only `Supervisor` monitoring the middle stage |
 
 ---
 

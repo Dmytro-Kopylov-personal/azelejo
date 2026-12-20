@@ -16,11 +16,11 @@ Two replays of the same snapshot produce matching cell `state` digests (`CellSta
 
 ## Runtime enforcement (as built)
 
-1. **Upload-time rejection (`POST /modules`):** `runtime::determinism::validate_wasm_replay_contract` compiles the module and rejects any WASI import (`wasi_*`) as well as any other host import with `400 Bad Request`.
-2. **Execution-time rejection (`WasmtimeEngine`):** `ensure_deterministic_module` enforces zero host imports before instantiation.
-3. **NaN canonicalization:** Wasmtime is configured with `cranelift_nan_canonicalization(true)` to eliminate cross-architecture NaN payload divergence.
-4. **Canonical state digests:** Cell state documents use `BTreeMap<String, StateValue>` (sorted keys) so identical state maps always hash to the same SHA-256.
-5. **Canonical tick ordering:** `SqlitePetgraphStore::topological_order` uses Kahn's algorithm with a `BTreeSet` tie-broken by `CellId` UUID, guaranteeing identical execution order across restarts and snapshot restores.
+1. **Upload-time rejection (`POST /modules`):** `runtime::determinism::validate_wasm_replay_contract` compiles with the shared `deterministic_wasmtime_config()` and rejects any WASI import (`wasi_*`), any other host import, shared-memory threads, relaxed SIMD, and multi-memory with `400 Bad Request`.
+2. **Execution-time rejection (`WasmtimeEngine`):** `ensure_deterministic_module` enforces zero host imports before caching or instantiating.
+3. **Deterministic Wasmtime config:** `cranelift_nan_canonicalization(true)`, `wasm_threads(false)`, `wasm_relaxed_simd(false)`, and `wasm_multi_memory(false)`.
+4. **Canonical state & snapshot digests:** Cell state documents use `BTreeMap<String, StateValue>` (sorted keys; non-finite floats rejected, `-0.0` normalized to `0.0`), `Snapshot.mailboxes` uses `BTreeMap<CellId, Vec<Message>>`, and `Receipt.output_digest` uses `canonical_emitted_digest` (excluding per-run UUIDs and timestamps).
+5. **Canonical tick & store ordering:** `SqlitePetgraphStore::topological_order` uses Kahn's algorithm with a `BTreeSet` tie-broken by `CellId` UUID; fallback cell lists, scenarios, invariants, and SQLite reads use explicit canonical ordering.
 
 ---
 

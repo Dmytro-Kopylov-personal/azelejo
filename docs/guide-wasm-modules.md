@@ -121,13 +121,15 @@ Limits come from the cell's current `Policy` (set at creation, updatable via `PU
 |---|---|---|---|
 | Fuel | `fuel_limit` | `1_000_000_000` | Wasmtime fuel metering; exhaustion traps → `TransitionStatus::LimitExceeded { limit: Fuel }` |
 | Wall time | `time_limit_ms` | `5_000` ms | Wasmtime epoch interruption (10 ms ticker) + outer timeout guard → `TransitionStatus::LimitExceeded { limit: Time }` |
-| Linear memory | `memory_limit_bytes` | `67_108_864` (64 MiB) | `ResourceLimiter` caps total allocated memory across memories; initial allocation or denied growth trap → `TransitionStatus::LimitExceeded { limit: Memory }` |
-| WASM tables | *(fixed host cap)* | `10_000` elements | `ResourceLimiter::table_growing` rejects growth above 10,000 elements → `LimitExceeded { limit: Memory }` |
+| Linear memory | `memory_limit_bytes` | `67_108_864` (64 MiB) | `ResourceLimiter` caps allocated bytes (`memories=1`, `instances=1`) with rollback on failed growth → `TransitionStatus::LimitExceeded { limit: Memory }` |
+| WASM tables | *(fixed host cap)* | `4` tables / `10_000` elements total | `ResourceLimiter` caps table count (`4`) and cumulative elements (`10_000`) → `LimitExceeded { limit: Memory }` |
+| Null `alloc` pointer | *(fixed ABI rule)* | non-zero for `input_len > 0` | Returning `0` when input is non-empty yields `LimitExceeded { limit: Memory }` |
 | Output buffer | *(fixed host cap)* | `1 MiB` | Returning `out_len > 1_048_576` fails as a host WASM error |
+| Output items | *(fixed host cap)* | `1024` ops / `256` logs / `256` messages | Exceeding any count fails the transition with `TransitionStatus::Failed { reason }` |
 
-- Each transition instantiates a **fresh WASM instance** (compiled `wasmtime::Module` is cached by `ModuleId`).
-- Cranelift NaN canonicalization is enabled (`cranelift_nan_canonicalization(true)`).
-- Transitions that hit a limit or trap do **not** commit state patches, and the cell returns to `Idle`.
+- Each transition instantiates a **fresh WASM instance** (compiled `wasmtime::Module` is cached by `ModuleId`, bounded to `256` entries).
+- Deterministic Wasmtime config disables `wasm_threads`, `wasm_relaxed_simd`, and `wasm_multi_memory`, and enables `cranelift_nan_canonicalization(true)`.
+- Transitions that hit a limit or trap (including in a WASM `start` function) do **not** commit state patches, and the cell returns to `Idle`.
 
 ---
 
