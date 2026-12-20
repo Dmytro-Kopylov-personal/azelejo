@@ -202,6 +202,19 @@ async fn main() -> Result<()> {
             let cid = &r.cell_id;
             let status = &r.status;
             println!("    cell={cid}  status={status}");
+            if let Some(tid_str) = &r.transition_id {
+                if let Ok(tid_uuid) = uuid::Uuid::parse_str(tid_str) {
+                    let tid = azulejos_core::ids::TransitionId(tid_uuid);
+                    if let Ok(receipt) = app.audit.get_receipt(&tid).await {
+                        println!(
+                            "      receipt: before={}… after={}… policy={}…",
+                            &receipt.state_before_digest.0[..12],
+                            &receipt.state_after_digest.0[..12],
+                            &receipt.policy_digest.0[..12],
+                        );
+                    }
+                }
+            }
         }
 
         // Print state after each tick

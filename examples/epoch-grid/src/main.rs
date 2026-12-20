@@ -194,24 +194,37 @@ async fn print_chain_from_ids(app: &axum::Router, transition_ids: &[String], cel
         });
     }
 
-    // Verify chain using prev_record_digest pointers: record[n+1].prev_record_digest
-    // should match the digest that was computed at insertion time from record[n].
-    // We can't recompute this from the HTTP JSON (field ordering may differ from DB).
-    // Instead, verify the pointer chain: for each consecutive pair, check that
-    // record[n+1].prev_record_digest is non-null and different from record[n]'s.
-    // True tamper-detection uses ContentDigest::of_json on the DB-stored struct.
+    // Verify Merkle chain cryptographically:
+    // - Genesis record must have prev_record_digest == None.
+    // - Each subsequent record's prev_record_digest must equal SHA-256 of the
+    //   preceding AuditRecord JSON, and receipt_digest must equal SHA-256 of its Receipt.
     let chain_ok: Vec<bool> = (0..records.len())
         .map(|i| {
-            if i == 0 {
-                // Genesis: prev_record_digest must be null
-                records[i]["prev_record_digest"].is_null()
-            } else {
-                // Non-genesis: must have a non-null, non-empty prev_record_digest
-                records[i]["prev_record_digest"]
-                    .as_str()
-                    .map(|s| !s.is_empty())
+            let receipt_ok = if let (Some(expected_rcd), Ok(rcpt)) = (
+                records[i]["receipt_digest"].as_str(),
+                serde_json::from_value::<azulejos_core::receipt::Receipt>(receipts[i].clone()),
+            ) {
+                azulejos_core::ids::ContentDigest::of_json(&rcpt)
+                    .map(|d| d.0 == expected_rcd)
                     .unwrap_or(false)
-            }
+            } else {
+                false
+            };
+
+            let link_ok = if i == 0 {
+                records[i]["prev_record_digest"].is_null()
+            } else if let (Some(claimed_prev), Ok(prev_rec)) = (
+                records[i]["prev_record_digest"].as_str(),
+                serde_json::from_value::<audit::AuditRecord>(records[i - 1].clone()),
+            ) {
+                azulejos_core::ids::ContentDigest::of_json(&prev_rec)
+                    .map(|d| d.0 == claimed_prev)
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+
+            receipt_ok && link_ok
         })
         .collect();
 
@@ -386,12 +399,15 @@ async fn main() {
             tracked_ids.push(tid.clone());
         }
 
-        // Read count values from audit receipts (state_after_digest is a hash,
-        // but we can infer count = epoch since each cell increments by 1/tick).
-        // Since the increment is deterministic (delta=1, no conflicts), count = epoch.
-        for row in counts.iter_mut() {
-            for c in row.iter_mut() {
-                *c = epoch as i64;
+        // Read actual count values from each cell's persisted state.
+        for (r, row_ids) in cell_ids.iter().enumerate() {
+            for (c, cid) in row_ids.iter().enumerate() {
+                let (s, st) = get_json(&app, &format!("/cells/{cid}/state")).await;
+                if s == StatusCode::OK {
+                    if let Some(n) = st["data"]["count"].as_i64() {
+                        counts[r][c] = n;
+                    }
+                }
             }
         }
 

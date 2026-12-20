@@ -1179,6 +1179,9 @@ window.doTick = async function() {
   try {
     const res  = await fetch('/tick', { method:'POST' });
     const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
     const activeSenders = new Set(
       (data.results||[]).filter(r => r.message_outcomes?.length > 0).map(r => r.cell_id)
     );
@@ -1203,8 +1206,8 @@ window.doTick = async function() {
     }, delay + 400);
 
     spawnEdgeParticles(activeSenders);
-    addToLog(data);
     await refreshGraphState();
+    addToLog(data);
     await refreshLastTickOrder();
     spawnExecOrderBadges();
     refreshTimeline();

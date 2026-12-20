@@ -19,7 +19,6 @@
 //! - `TOPOLOGY=ring[:N]`
 //! - `TOPOLOGY=star[:N]`
 //! - `TOPOLOGY=chain[:N]`
-//! - `TOPOLOGY=pipeline[:N]`
 //! - `TOPOLOGY=watchdog[:N]` (default 3 workers)
 //! - `TOPOLOGY=assembly-line[:N]` (default 3 stages)
 
@@ -468,9 +467,14 @@ fn draw(f: &mut Frame, app: &mut TuiApp) {
             )]));
             timeline_lines.push(Line::from(""));
             for rec in &summary.cells {
-                let status_color = if rec.status.contains("success") || rec.status == "ok" {
+                let status_lower = rec.status.to_ascii_lowercase();
+                let status_color = if status_lower == "ok" || status_lower.contains("success") {
                     Color::Green
-                } else if rec.status.contains("fail") || rec.status.contains("error") {
+                } else if status_lower.contains("fail")
+                    || status_lower.contains("error")
+                    || status_lower.contains("panic")
+                    || status_lower.contains("limit")
+                {
                     Color::Red
                 } else {
                     Color::DarkGray

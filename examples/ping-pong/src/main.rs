@@ -28,7 +28,7 @@ use tower::ServiceExt;
 
 fn counter_wasm() -> Vec<u8> {
     // Cell increments state["count"] by 1 each invocation.
-    let output = r#"{"ops":[{"op":"set","key":"count","value":1}],"logs":["tick"]}"#;
+    let output = r#"{"ops":[{"op":"increment","key":"count","delta":1}],"logs":["tick"]}"#;
     let len = output.len();
     let escaped = output.replace('\\', "\\\\").replace('"', "\\\"");
     let wat = format!(
