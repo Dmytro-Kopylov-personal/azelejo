@@ -49,11 +49,24 @@ impl crate::AuditLog for InMemoryAuditLog {
         result: &TransitionResult,
         receipt: &Receipt,
     ) -> Result<AuditId> {
+        if result.transition_id != receipt.transition_id || result.cell_id != receipt.cell_id {
+            return Err(AzulejosError::Internal(
+                "audit record_transition mismatch between result and receipt IDs".into(),
+            ));
+        }
+
+        let receipt_digest =
+            ContentDigest::of_json(receipt).map_err(AzulejosError::Serialization)?;
         let id = AuditId::new();
         let mut data = self
             .data
             .lock()
             .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
+
+        // Idempotency guard: avoid overwriting existing records or breaking the chain.
+        if let Some(existing) = data.records.get(&receipt.transition_id) {
+            return Ok(existing.id.clone());
+        }
 
         // Compute prev_record_digest atomically under the same lock so concurrent
         // transitions for the same cell cannot fork the Merkle chain.
@@ -74,6 +87,7 @@ impl crate::AuditLog for InMemoryAuditLog {
             event_type: transition_status_to_event_type(&result.status).to_string(),
             created_at: chrono::Utc::now(),
             prev_record_digest,
+            receipt_digest: Some(receipt_digest),
         };
 
         data.last_record_per_cell
@@ -96,7 +110,11 @@ impl crate::AuditLog for InMemoryAuditLog {
             .filter(|r| r.trace_id == *trace_id)
             .cloned()
             .collect();
-        matching.sort_by_key(|r| r.created_at);
+        matching.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.0.cmp(&b.id.0))
+        });
         Ok(matching)
     }
 

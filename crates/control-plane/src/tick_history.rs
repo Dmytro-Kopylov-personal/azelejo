@@ -139,7 +139,7 @@ impl TickEpochHistory for SqliteTickEpochHistory {
                 return;
             }
         };
-        let epoch = record.epoch as i64;
+        let epoch = i64::try_from(record.epoch).unwrap_or(i64::MAX);
         let conn = Arc::clone(&self.conn);
         let result: std::result::Result<(), String> = (|| {
             let db = conn
@@ -171,7 +171,7 @@ impl TickEpochHistory for SqliteTickEpochHistory {
             let mut stmt = db
                 .prepare("SELECT payload FROM tick_epoch_history ORDER BY epoch DESC LIMIT ?1")
                 .map_err(|e| AzulejosError::Storage(format!("tick history stmt: {e}")))?;
-            let lim = limit as i64;
+            let lim = i64::try_from(limit).unwrap_or(i64::MAX);
             let rows = stmt
                 .query_map(rusqlite::params![lim], |row| row.get::<_, Vec<u8>>(0))
                 .map_err(|e| AzulejosError::Storage(format!("tick history q: {e}")))?;

@@ -12,6 +12,10 @@ pub trait MessagingLayer: Send + Sync {
     /// Route and enqueue a message. Returns the delivery outcome.
     async fn publish(&self, message: Message) -> Result<MessageOutcome>;
 
+    /// Atomically check mailbox capacity and enqueue if space is available.
+    /// Returns `MessageDeliveryStatus::Dropped(DropReason::MailboxFull)` when full.
+    async fn publish_bounded(&self, message: Message, capacity: usize) -> Result<MessageOutcome>;
+
     /// Dequeue the next message for a cell (used by Cell Executor).
     async fn consume(&self, cell_id: &CellId) -> Result<Option<Message>>;
 
@@ -25,9 +29,9 @@ pub trait MessagingLayer: Send + Sync {
     /// Return the current number of messages in a cell's mailbox.
     async fn mailbox_len(&self, cell_id: &CellId) -> Result<usize>;
 
-    /// Dump all non-empty mailboxes.
+    /// Dump all non-empty mailboxes in canonical `CellId` order.
     /// Used by the snapshot engine.
-    async fn dump_all_mailboxes(&self) -> Result<std::collections::HashMap<CellId, Vec<Message>>>;
+    async fn dump_all_mailboxes(&self) -> Result<std::collections::BTreeMap<CellId, Vec<Message>>>;
 
     /// Replace all mailboxes with the provided snapshot data.
     ///
@@ -35,7 +39,7 @@ pub trait MessagingLayer: Send + Sync {
     /// Called exclusively by the snapshot restore path while the tick lock is held.
     async fn restore_mailboxes(
         &self,
-        mailboxes: std::collections::HashMap<CellId, Vec<Message>>,
+        mailboxes: std::collections::BTreeMap<CellId, Vec<Message>>,
     ) -> Result<()>;
 }
 

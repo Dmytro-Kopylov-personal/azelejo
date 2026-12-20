@@ -156,6 +156,8 @@ pub fn build_file_sandbox_router(path: &Path) -> anyhow::Result<axum::Router> {
         .map_err(|e| anyhow::anyhow!("sqlite journal_mode WAL: {e}"))?;
     conn.pragma_update(None, "synchronous", "NORMAL")
         .map_err(|e| anyhow::anyhow!("sqlite synchronous NORMAL: {e}"))?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(|e| anyhow::anyhow!("sqlite foreign_keys ON: {e}"))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|e| anyhow::anyhow!("sqlite busy_timeout: {e}"))?;
     apply_catalog_schema(&conn)?;
@@ -163,9 +165,9 @@ pub fn build_file_sandbox_router(path: &Path) -> anyhow::Result<axum::Router> {
 }
 
 pub fn durable_db_path(root: &Path, session_id: &str) -> anyhow::Result<PathBuf> {
-    let _ = Uuid::parse_str(session_id.trim())
+    let uuid = Uuid::parse_str(session_id.trim())
         .map_err(|_| anyhow::anyhow!("session_id must be a UUID"))?;
-    Ok(root.join(format!("{session_id}.db")))
+    Ok(root.join(format!("{uuid}.db")))
 }
 
 pub fn session_id_from_db_filename(path: &Path) -> Option<String> {
@@ -248,7 +250,11 @@ pub fn scan_durable_sandboxes(
     let mut paths: Vec<PathBuf> = fs::read_dir(root)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| p.is_file())
+        .filter(|p| {
+            fs::symlink_metadata(p)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+        })
         .collect();
     paths.sort();
 
@@ -257,15 +263,26 @@ pub fn scan_durable_sandboxes(
             continue;
         };
 
-        match try_open_file_sandbox(&path)? {
-            None => tracing::warn!(?path, "skipping durable sandbox (exclusive lock busy)"),
-            Some((router, lock_file)) => {
-                let (created_at, label) = match read_sandbox_meta(&path)? {
-                    Some(m) => (m.created_at, m.label),
-                    None => (
+        match try_open_file_sandbox(&path) {
+            Err(e) => {
+                tracing::warn!(?path, error = %e, "skipping corrupt or unreadable durable sandbox");
+            }
+            Ok(None) => tracing::warn!(?path, "skipping durable sandbox (exclusive lock busy)"),
+            Ok(Some((router, lock_file))) => {
+                let (created_at, label) = match read_sandbox_meta(&path) {
+                    Ok(Some(m)) => (m.created_at, m.label),
+                    Ok(None) => (
                         file_created_at_rfc3339(&path).unwrap_or_else(|_| Utc::now().to_rfc3339()),
                         None,
                     ),
+                    Err(e) => {
+                        tracing::warn!(?path, error = %e, "failed to read sandbox meta; falling back to file metadata");
+                        (
+                            file_created_at_rfc3339(&path)
+                                .unwrap_or_else(|_| Utc::now().to_rfc3339()),
+                            None,
+                        )
+                    }
                 };
                 out.push((session_id, router, path, created_at, label, lock_file));
             }

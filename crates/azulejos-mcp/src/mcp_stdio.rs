@@ -6,6 +6,52 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// Maximum JSON-RPC request line length accepted on stdio (4 MiB, enough for
+/// base64-encoded 2 MiB WASM modules plus JSON framing).
+const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_bounded_line(
+    reader: &mut BufReader<tokio::io::Stdin>,
+    out: &mut Vec<u8>,
+) -> std::io::Result<Option<bool>> {
+    out.clear();
+    let mut exceeded = false;
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return if out.is_empty() && !exceeded {
+                Ok(None)
+            } else {
+                Ok(Some(exceeded))
+            };
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let chunk = &buf[..=pos];
+            if !exceeded {
+                if out.len().saturating_add(chunk.len()) > MAX_MCP_LINE_BYTES {
+                    exceeded = true;
+                    out.clear();
+                } else {
+                    out.extend_from_slice(chunk);
+                }
+            }
+            let consumed = pos + 1;
+            reader.consume(consumed);
+            return Ok(Some(exceeded));
+        }
+        let consumed = buf.len();
+        if !exceeded {
+            if out.len().saturating_add(consumed) > MAX_MCP_LINE_BYTES {
+                exceeded = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(buf);
+            }
+        }
+        reader.consume(consumed);
+    }
+}
+
 #[derive(Clone)]
 pub struct StdioServe {
     svc: Arc<crate::AzulejosMcp>,
@@ -31,21 +77,46 @@ impl StdioServe {
     pub async fn run(&self) -> anyhow::Result<()> {
         let mut stdin = BufReader::new(tokio::io::stdin());
         let mut stdout = tokio::io::stdout();
-        let mut line_buf = String::new();
+        let mut raw_buf = Vec::new();
 
         loop {
-            line_buf.clear();
-            let n = stdin.read_line(&mut line_buf).await?;
-            if n == 0 {
-                break;
+            let exceeded = match read_bounded_line(&mut stdin, &mut raw_buf).await? {
+                None => break,
+                Some(ex) => ex,
+            };
+            if exceeded {
+                tracing::warn!(
+                    max_bytes = MAX_MCP_LINE_BYTES,
+                    "JSON-RPC line exceeded maximum length"
+                );
+                reply_error(
+                    &mut stdout,
+                    Value::Null,
+                    -32600,
+                    format!("Invalid Request: line exceeds {MAX_MCP_LINE_BYTES} bytes"),
+                )
+                .await?;
+                continue;
             }
-            let line = line_buf.trim();
+            let line = match std::str::from_utf8(&raw_buf) {
+                Ok(s) => s.trim(),
+                Err(e) => {
+                    reply_error(
+                        &mut stdout,
+                        Value::Null,
+                        -32700,
+                        format!("Parse error: invalid UTF-8: {e}"),
+                    )
+                    .await?;
+                    continue;
+                }
+            };
             if line.is_empty() {
                 continue;
             }
 
-            let req: JsonRpcRequest = match serde_json::from_str(line) {
-                Ok(r) => r,
+            let raw_val: Value = match serde_json::from_str(line) {
+                Ok(v) => v,
                 Err(e) => {
                     tracing::warn!(error = %e, "bad JSON-RPC line");
                     reply_error(
@@ -59,24 +130,35 @@ impl StdioServe {
                 }
             };
 
-            if req.jsonrpc.as_deref() != Some("2.0") {
-                if let Some(ref id) = req.id {
-                    reply_error(&mut stdout, id.clone(), -32600, "Invalid Request").await?;
-                }
-                continue;
-            }
-
-            let Some(id) = req.id.clone() else {
-                Self::maybe_log_notification(&req);
+            let Some(obj) = raw_val.as_object() else {
+                reply_error(&mut stdout, Value::Null, -32600, "Invalid Request").await?;
                 continue;
             };
 
-            let result = dispatch_request(&self.svc, &req.method, &req.params).await;
+            let id_opt = obj.get("id").cloned();
+            let version_ok = obj.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0");
+            let method_opt = obj.get("method").and_then(|v| v.as_str());
+
+            if !version_ok || method_opt.is_none() {
+                let err_id = id_opt.unwrap_or(Value::Null);
+                reply_error(&mut stdout, err_id, -32600, "Invalid Request").await?;
+                continue;
+            }
+            let method = method_opt.unwrap_or_default().to_string();
+            let params = obj.get("params").cloned().unwrap_or(Value::Null);
+
+            // Absent "id" key => JSON-RPC notification. Explicit "id": null => request.
+            let Some(id) = id_opt else {
+                Self::maybe_log_notification(&method);
+                continue;
+            };
+
+            let result = dispatch_request(&self.svc, &method, &params).await;
 
             if let Some(audit) = self.audit.as_ref().map(Arc::clone) {
-                let method = req.method.clone();
+                let method = method.clone();
                 let rpc_id = id.clone();
-                let params = req.params.clone();
+                let params = params.clone();
                 let request_line = line.to_string();
                 let response_for_audit = match &result {
                     Ok(ref v) => {
@@ -115,21 +197,11 @@ impl StdioServe {
         Ok(())
     }
 
-    fn maybe_log_notification(req: &JsonRpcRequest) {
-        if req.method != "notifications/initialized" && req.method != "initialized" {
-            tracing::debug!(method = %req.method, "ignored notification");
+    fn maybe_log_notification(method: &str) {
+        if method != "notifications/initialized" && method != "initialized" {
+            tracing::debug!(method = %method, "ignored notification");
         }
     }
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct JsonRpcRequest {
-    #[serde(rename = "jsonrpc")]
-    jsonrpc: Option<String>,
-    id: Option<Value>,
-    method: String,
-    #[serde(default)]
-    params: Value,
 }
 
 #[derive(Debug)]
@@ -197,7 +269,7 @@ fn tool_catalog() -> Vec<ToolMeta> {
     vec![
         tool(
             "sandbox_create",
-            "Create a new isolated Azulejos sandbox (in-memory SQLite; full control-plane API in-process). Returns session_id.",
+            "Create a new isolated Azulejos sandbox (in-memory SQLite by default, or durable WAL SQLite when AZULEJOS_MCP_SANDBOX_DATA is set). Returns session_id.",
             json!({
                 "type": "object",
                 "properties": {
@@ -402,6 +474,9 @@ async fn dispatch_request(
                 .is_some_and(|v| {
                     v.get("error")
                         .is_some_and(|e| e.as_str().is_some() || e.is_object())
+                        || v.get("http_status")
+                            .and_then(|s| s.as_u64())
+                            .is_some_and(|code| code >= 400)
                 });
             Ok(wrap_tool_text(raw, is_error))
         }
@@ -433,4 +508,53 @@ fn initialize_result(params: &Value) -> Value {
 
 fn tools_list_value() -> Value {
     json!({"tools": tool_catalog()})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dispatch_request_sets_is_error_on_http_4xx_and_false_on_200() {
+        let svc = Arc::new(crate::AzulejosMcp::new());
+
+        let create_resp = dispatch_request(
+            &svc,
+            "tools/call",
+            &json!({ "name": "sandbox_create", "arguments": {} }),
+        )
+        .await
+        .expect("sandbox_create succeeds");
+        assert_eq!(create_resp["isError"], false);
+        let created: Value =
+            serde_json::from_str(create_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        let session_id = created["session_id"].as_str().unwrap();
+
+        let list_resp = dispatch_request(
+            &svc,
+            "tools/call",
+            &json!({
+                "name": "cell_list",
+                "arguments": { "session_id": session_id }
+            }),
+        )
+        .await
+        .expect("cell_list dispatches");
+        assert_eq!(list_resp["isError"], false);
+
+        let missing_resp = dispatch_request(
+            &svc,
+            "tools/call",
+            &json!({
+                "name": "cell_get",
+                "arguments": {
+                    "session_id": session_id,
+                    "cell_id": uuid::Uuid::new_v4().to_string()
+                }
+            }),
+        )
+        .await
+        .expect("cell_get dispatches");
+        assert_eq!(missing_resp["isError"], true);
+    }
 }

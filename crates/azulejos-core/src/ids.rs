@@ -22,7 +22,7 @@ impl fmt::Display for ModuleId {
 }
 
 /// Unique identifier for a deployed cell instance.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CellId(pub Uuid);
 
 impl CellId {
@@ -129,9 +129,8 @@ impl ContentDigest {
     }
 
     pub fn of_json<T: serde::Serialize>(value: &T) -> Result<Self, serde_json::Error> {
-        // Keys are sorted via BTreeMap in all types; serde_json serializes BTreeMap in key order.
-        // This produces deterministic JSON suitable for content addressing (RFC 8785 compatible
-        // for the subset of types used in StateValue).
+        // Maps using BTreeMap serialize keys in sorted order; structs serialize fields
+        // in Rust declaration order (not strict RFC 8785 lexicographical order).
         let json = serde_json::to_vec(value)?;
         Ok(Self::of(&json))
     }

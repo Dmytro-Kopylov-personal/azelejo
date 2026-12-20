@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use axum::{extract::State, http::StatusCode, Json};
 use azulejos_core::ids::{CellId, TraceId};
-use azulejos_core::policy::{Policy, PolicySpec, StatePermissions};
-use azulejos_core::state::PatchOp;
+use azulejos_core::policy::{Policy, PolicySpec};
+use azulejos_core::state::{CellState, PatchOp};
 use azulejos_core::transition::{ExecutionContext, TickPayload, TransitionInput, TransitionStatus};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ pub struct PolicyDiff {
     pub dropped_in_baseline: Vec<String>,
     /// Whether the final status strings differ between the two runs.
     pub status_differs: bool,
-    /// Whether the number of emitted messages differs.
+    /// Whether the number of permitted emitted messages differs.
     pub message_count_differs: bool,
 }
 
@@ -51,125 +51,121 @@ pub struct SimulateResponse {
 
 // ── Dry-run helper ────────────────────────────────────────────────────────────
 
-/// Execute one tick transition for `cell_id` under the given `policy` without
-/// mutating any state, draining any mailbox, or writing to the audit log.
+fn op_key(op: &PatchOp) -> &str {
+    match op {
+        PatchOp::Set { key, .. } => key.as_str(),
+        PatchOp::Delete { key } => key.as_str(),
+        PatchOp::Increment { key, .. } => key.as_str(),
+        PatchOp::Append { key, .. } => key.as_str(),
+    }
+}
+
+struct DryRunSnapshot<'a> {
+    cell_id: &'a CellId,
+    module_bytes: &'a [u8],
+    initial_state: &'a CellState,
+    initial_messages: &'a [azulejos_core::message::Message],
+    base_epoch: u64,
+}
+
+/// Simulate `steps` consecutive ticks for `cell_id` under `policy` against an
+/// isolated state/mailbox snapshot without mutating live state or audit records.
 ///
-/// Returns `(status_string, allowed_op_keys, emitted_count)`.
+/// Returns `(final_status_string, allowed_op_keys, permitted_emitted_count)`.
 async fn run_cell_dry(
     state: &Arc<AppState>,
-    cell_id: &CellId,
+    snap: &DryRunSnapshot<'_>,
     policy: &Policy,
+    steps: u64,
 ) -> Result<(String, Vec<String>, usize), ApiError> {
-    // Load cell registration (needed for module_id).
-    let cell = state
-        .cell_registry
-        .get(cell_id)
-        .await
-        .map_err(ApiError::from)?;
+    let mut sim_state = snap.initial_state.clone();
+    let mut pending_messages = snap.initial_messages.to_vec();
+    let mut allowed_ops = Vec::new();
+    let mut total_emitted_allowed = 0usize;
+    let mut last_status = TransitionStatus::Ok;
 
-    // Load WASM bytes.
-    let module_bytes = state
-        .module_store
-        .load(&cell.module_id)
-        .await
-        .map_err(ApiError::from)?;
+    for step in 1..=steps {
+        let state_before_data = sim_state.data.clone();
+        let inbox = std::mem::take(&mut pending_messages);
 
-    // Load current state (read-only — no revision claim).
-    let current_state = state
-        .state_store
-        .load(cell_id)
-        .await
-        .map_err(ApiError::from)?;
-    let expected_revision = current_state.revision;
+        let transition_input = TransitionInput {
+            cell_id: snap.cell_id.clone(),
+            state_revision_expected: sim_state.revision,
+            state: sim_state.clone(),
+            policy: policy.clone(),
+            messages: inbox,
+            invocation: None,
+            tick: Some(TickPayload {
+                epoch: snap.base_epoch.saturating_add(step),
+            }),
+            context: ExecutionContext {
+                trace_id: TraceId::new(),
+                parent_transition_id: None,
+                triggered_at: Utc::now(),
+            },
+        };
 
-    // Peek mailbox without consuming — non-destructive preview.
-    let messages = state
-        .messaging
-        .mailbox_snapshot(cell_id)
-        .await
-        .unwrap_or_default();
+        let result = state
+            .runtime
+            .execute(transition_input, snap.module_bytes)
+            .await
+            .map_err(ApiError::from)?;
 
-    let epoch = state.epoch.load(Ordering::SeqCst);
+        // Count only emitted messages permitted by sender channel policy.
+        for msg in &result.emitted {
+            let send_ok = state
+                .policy_engine
+                .check_channel_send(policy, &msg.channel_id)
+                .await
+                .unwrap_or(false);
+            if send_ok {
+                total_emitted_allowed += 1;
+            }
+        }
 
-    let transition_input = TransitionInput {
-        cell_id: cell_id.clone(),
-        state_revision_expected: expected_revision,
-        state: current_state,
-        policy: policy.clone(),
-        messages,
-        invocation: None,
-        tick: Some(TickPayload { epoch }),
-        context: ExecutionContext {
-            trace_id: TraceId::new(),
-            parent_transition_id: None,
-            triggered_at: Utc::now(),
-        },
-    };
-
-    let result = state
-        .runtime
-        .execute(transition_input, &module_bytes)
-        .await
-        .map_err(ApiError::from)?;
-
-    let emitted_count = result.emitted.len();
-
-    // Mirror the policy-filter logic from tick.rs: check whether any state-write
-    // op would be blocked by this policy.
-    let effective_permission = |key: &str| -> &StatePermissions {
-        policy
-            .state_key_permissions
-            .iter()
-            .find(|p| p.key == key)
-            .map(|p| &p.permission)
-            .unwrap_or(&policy.state_permissions)
-    };
-
-    fn op_key(op: &PatchOp) -> &str {
-        match op {
-            PatchOp::Set { key, .. } => key.as_str(),
-            PatchOp::Delete { key } => key.as_str(),
-            PatchOp::Increment { key, .. } => key.as_str(),
-            PatchOp::Append { key, .. } => key.as_str(),
+        if result.status == TransitionStatus::Ok {
+            if let Some(reason) = crate::handlers::check_state_write_policy(
+                policy,
+                &state_before_data,
+                &result.state_patch,
+            ) {
+                last_status = TransitionStatus::Failed { reason };
+            } else {
+                for op in &result.state_patch.ops {
+                    allowed_ops.push(op_key(op).to_owned());
+                }
+                match result.state_patch.apply_to_data(&state_before_data) {
+                    Ok(next_data) => {
+                        sim_state.data = next_data;
+                        sim_state.revision = sim_state.revision.saturating_add(1);
+                        last_status = TransitionStatus::Ok;
+                    }
+                    Err(e) => {
+                        last_status = TransitionStatus::Failed {
+                            reason: e.to_string(),
+                        };
+                    }
+                }
+            }
+        } else {
+            last_status = result.status;
         }
     }
 
-    let (final_status, allowed_ops) = if result.status == TransitionStatus::Ok {
-        let write_blocked = result.state_patch.ops.iter().any(|op| {
-            matches!(
-                effective_permission(op_key(op)),
-                StatePermissions::None | StatePermissions::Read
-            )
-        });
-
-        if write_blocked {
-            let failed = TransitionStatus::Failed {
-                reason: "state write forbidden by policy".into(),
-            };
-            (failed, vec![])
-        } else {
-            // Collect the keys of ops that would be committed.
-            let ops: Vec<String> = result
-                .state_patch
-                .ops
-                .iter()
-                .map(|op| op_key(op).to_owned())
-                .collect();
-            (result.status, ops)
-        }
-    } else {
-        (result.status, vec![])
-    };
-
-    Ok((format!("{final_status:?}"), allowed_ops, emitted_count))
+    Ok((
+        format!("{last_status:?}"),
+        allowed_ops,
+        total_emitted_allowed,
+    ))
 }
 
 // ── Handler ───────────────────────────────────────────────────────────────────
 
 /// `POST /simulate`
 ///
-/// Run a single cell's tick under both its current policy (baseline) and a
-/// caller-supplied variant policy, then diff the results.
+/// Simulate `steps` (1–10) transitions for a single cell under both its current
+/// policy (baseline) and a caller-supplied variant policy against the same
+/// initial snapshot, then diff the results.
 ///
 /// Read-only: no state is mutated, no audit entries are written, and the
 /// cell's mailbox is peeked but not drained.
@@ -186,24 +182,49 @@ pub async fn simulate(
 
     let cell_id = CellId(req.cell_id);
 
-    // Verify cell exists and retrieve its current policy.
+    // Snapshot cell, module bytes, state, mailbox, and epoch once so baseline
+    // and variant observe identical starting conditions.
     let cell = state
         .cell_registry
         .get(&cell_id)
         .await
         .map_err(ApiError::from)?;
+    let module_bytes = state
+        .module_store
+        .load(&cell.module_id)
+        .await
+        .map_err(ApiError::from)?;
+    let initial_state = state
+        .state_store
+        .load(&cell_id)
+        .await
+        .map_err(ApiError::from)?;
+    let initial_messages = state
+        .messaging
+        .mailbox_snapshot(&cell_id)
+        .await
+        .unwrap_or_default();
+    let base_epoch = state.epoch.load(Ordering::SeqCst);
 
     // Build variant policy from the provided spec.
     let variant_policy = Policy::new(req.policy_variant)
         .map_err(|e| ApiError::bad_request(format!("invalid policy spec: {e}")))?;
 
+    let snap = DryRunSnapshot {
+        cell_id: &cell_id,
+        module_bytes: &module_bytes,
+        initial_state: &initial_state,
+        initial_messages: &initial_messages,
+        base_epoch,
+    };
+
     // Run baseline (cell's current policy).
     let (baseline_status, baseline_ops, baseline_msg_count) =
-        run_cell_dry(&state, &cell_id, &cell.policy).await?;
+        run_cell_dry(&state, &snap, &cell.policy, req.steps).await?;
 
     // Run variant (caller-supplied policy).
     let (variant_status, variant_ops, variant_msg_count) =
-        run_cell_dry(&state, &cell_id, &variant_policy).await?;
+        run_cell_dry(&state, &snap, &variant_policy, req.steps).await?;
 
     // Compute diff.
     let baseline_set: std::collections::HashSet<String> = baseline_ops.into_iter().collect();

@@ -14,6 +14,7 @@ async fn main() -> anyhow::Result<()> {
     let conn = rusqlite::Connection::open(&db_path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     state_store::schema::apply_schema(&conn)?;
     audit::schema::apply_schema(&conn)?;
@@ -53,6 +54,14 @@ async fn main() -> anyhow::Result<()> {
         },
     );
     let addr = std::env::var("AZULEJOS_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".to_string());
+    if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
+        if !sock.ip().is_loopback() {
+            tracing::warn!(
+                addr = %addr,
+                "binding control plane to a non-loopback address over plaintext HTTP; GET routes are unauthenticated — place behind a TLS-terminating reverse proxy"
+            );
+        }
+    }
     info!("listening on {}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;

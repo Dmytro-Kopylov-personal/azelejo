@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt;
 use uuid::Uuid;
 
@@ -75,7 +75,7 @@ pub struct Snapshot {
     /// Active graph edges at snapshot time.
     pub edges: Vec<Edge>,
     /// All non-empty mailboxes at snapshot time, keyed by recipient cell_id.
-    pub mailboxes: HashMap<CellId, Vec<Message>>,
+    pub mailboxes: BTreeMap<CellId, Vec<Message>>,
 }
 
 impl Snapshot {

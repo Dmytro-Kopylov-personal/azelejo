@@ -94,7 +94,9 @@ fn load_kv_one(
 fn apply_op_db(tx: &rusqlite::Transaction<'_>, cell_id: &str, op: &PatchOp) -> Result<()> {
     match op {
         PatchOp::Set { key, value } => {
-            let value_json = serde_json::to_string(value)?;
+            let mut normalized = value.clone();
+            normalized.validate_and_normalize()?;
+            let value_json = serde_json::to_string(&normalized)?;
             tx.execute(
                 "INSERT OR REPLACE INTO state_kv (cell_id, key, value_json) VALUES (?, ?, ?)",
                 rusqlite::params![cell_id, key, &value_json],
@@ -132,6 +134,8 @@ fn apply_op_db(tx: &rusqlite::Transaction<'_>, cell_id: &str, op: &PatchOp) -> R
         }
 
         PatchOp::Append { key, value } => {
+            let mut normalized = value.clone();
+            normalized.validate_and_normalize()?;
             let mut list = match load_kv_one(tx, cell_id, key)? {
                 None => vec![],
                 Some(StateValue::List(v)) => v,
@@ -141,7 +145,7 @@ fn apply_op_db(tx: &rusqlite::Transaction<'_>, cell_id: &str, op: &PatchOp) -> R
                     )))
                 }
             };
-            list.push(value.clone());
+            list.push(normalized);
             let new_val = serde_json::to_string(&StateValue::List(list))?;
             tx.execute(
                 "INSERT OR REPLACE INTO state_kv (cell_id, key, value_json) VALUES (?, ?, ?)",
@@ -159,15 +163,18 @@ fn apply_op_db(tx: &rusqlite::Transaction<'_>, cell_id: &str, op: &PatchOp) -> R
 impl crate::StateStore for SqliteStateStore {
     async fn load(&self, cell_id: &CellId) -> Result<CellState> {
         debug!(cell_id = %cell_id, "loading state from SQLite");
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
         let cid = cell_id_str(cell_id);
 
-        let data = load_kv(&conn, &cid)?;
+        let data = load_kv(&tx, &cid)?;
 
-        let revision: u64 = conn
+        let revision: u64 = tx
             .query_row(
                 "SELECT COALESCE(MAX(revision), 0) FROM state_revisions WHERE cell_id = ?",
                 [&cid],
@@ -177,7 +184,7 @@ impl crate::StateStore for SqliteStateStore {
             .and_then(rev_from_db)?;
 
         let (updated_by, updated_at) = if revision > 0 {
-            let (tid_str, committed_at): (String, String) = conn
+            let (tid_str, committed_at): (String, String) = tx
                 .query_row(
                     "SELECT transition_id, committed_at \
                      FROM state_revisions WHERE cell_id = ? AND revision = ?",
@@ -347,15 +354,18 @@ impl crate::StateStore for SqliteStateStore {
 
     async fn dump_all(&self) -> Result<Vec<CellState>> {
         debug!("dumping all cell states from SQLite");
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
-        // Get all distinct cell_ids that have state.
+        // Get all distinct cell_ids that have state in canonical order.
         let cell_ids: Vec<String> = {
-            let mut stmt = conn
-                .prepare("SELECT DISTINCT cell_id FROM state_kv UNION SELECT DISTINCT cell_id FROM state_revisions")
+            let mut stmt = tx
+                .prepare("SELECT DISTINCT cell_id FROM state_kv UNION SELECT DISTINCT cell_id FROM state_revisions ORDER BY cell_id ASC")
                 .map_err(|e| AzulejosError::Storage(e.to_string()))?;
             let rows = stmt
                 .query_map([], |row| row.get(0))
@@ -371,9 +381,9 @@ impl crate::StateStore for SqliteStateStore {
                 .map(azulejos_core::ids::CellId)
                 .map_err(|e| AzulejosError::Storage(format!("invalid cell_id '{cid}': {e}")))?;
 
-            let data = load_kv(&conn, &cid)?;
+            let data = load_kv(&tx, &cid)?;
 
-            let revision: u64 = conn
+            let revision: u64 = tx
                 .query_row(
                     "SELECT COALESCE(MAX(revision), 0) FROM state_revisions WHERE cell_id = ?",
                     [&cid],
@@ -383,7 +393,7 @@ impl crate::StateStore for SqliteStateStore {
                 .and_then(rev_from_db)?;
 
             let (updated_by, updated_at) = if revision > 0 {
-                let (tid_str, committed_at): (String, String) = conn
+                let (tid_str, committed_at): (String, String) = tx
                     .query_row(
                         "SELECT transition_id, committed_at \
                          FROM state_revisions WHERE cell_id = ? AND revision = ?",
@@ -432,8 +442,16 @@ impl crate::StateStore for SqliteStateStore {
         tx.execute_batch("DELETE FROM state_kv; DELETE FROM state_revisions;")
             .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
-        // Re-insert from snapshot.
+        // Re-insert from snapshot after verifying content digests.
         for state in &states {
+            let computed =
+                ContentDigest::of_json(&state.data).map_err(AzulejosError::Serialization)?;
+            if computed != state.digest {
+                return Err(AzulejosError::Storage(format!(
+                    "snapshot digest mismatch for cell {}: expected {}, computed {}",
+                    state.cell_id, state.digest.0, computed.0
+                )));
+            }
             let cid = state.cell_id.0.to_string();
             for (key, value) in &state.data {
                 let value_json = serde_json::to_string(value)?;

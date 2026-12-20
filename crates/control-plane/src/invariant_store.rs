@@ -8,7 +8,7 @@ pub trait InvariantStore: Send + Sync {
         name: String,
         kind: InvariantKind,
         created_epoch: u64,
-    ) -> RegisteredInvariant;
+    ) -> azulejos_core::error::Result<RegisteredInvariant>;
     fn list(&self) -> Vec<RegisteredInvariant>;
     fn get(&self, id: InvariantId) -> Option<RegisteredInvariant>;
     fn remove(&self, id: InvariantId) -> bool;
@@ -38,7 +38,7 @@ impl InvariantStore for InMemoryInvariantStore {
         name: String,
         kind: InvariantKind,
         created_epoch: u64,
-    ) -> RegisteredInvariant {
+    ) -> azulejos_core::error::Result<RegisteredInvariant> {
         let id = InvariantId::new();
         let reg = RegisteredInvariant {
             id,
@@ -48,12 +48,14 @@ impl InvariantStore for InMemoryInvariantStore {
         };
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(id, reg.clone());
-        reg
+        Ok(reg)
     }
 
     fn list(&self) -> Vec<RegisteredInvariant> {
         let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        map.values().cloned().collect()
+        let mut list: Vec<RegisteredInvariant> = map.values().cloned().collect();
+        list.sort_by_key(|i| (i.created_epoch, i.id.0));
+        list
     }
 
     fn get(&self, id: InvariantId) -> Option<RegisteredInvariant> {
@@ -93,7 +95,7 @@ impl InvariantStore for SqliteInvariantStore {
         name: String,
         kind: InvariantKind,
         created_epoch: u64,
-    ) -> RegisteredInvariant {
+    ) -> azulejos_core::error::Result<RegisteredInvariant> {
         let id = InvariantId::new();
         let reg = RegisteredInvariant {
             id,
@@ -101,19 +103,18 @@ impl InvariantStore for SqliteInvariantStore {
             kind,
             created_epoch,
         };
-        match (serde_json::to_vec(&reg), self.conn.lock()) {
-            (Ok(blob), Ok(db)) => {
-                if let Err(e) = db.execute(
-                    "INSERT OR REPLACE INTO invariants (id, payload) VALUES (?1, ?2)",
-                    rusqlite::params![id.0.to_string(), blob],
-                ) {
-                    tracing::error!(error = %e, "invariant_store register sqlite failed");
-                }
-            }
-            (Err(e), _) => tracing::error!(error = %e, "invariant_store serialize failed"),
-            (_, Err(_)) => tracing::error!("invariant_store sqlite mutex poisoned"),
-        }
-        reg
+        let blob = serde_json::to_vec(&reg)?;
+        let db = self.conn.lock().map_err(|_| {
+            azulejos_core::error::AzulejosError::Storage("sqlite mutex poisoned".into())
+        })?;
+        db.execute(
+            "INSERT OR REPLACE INTO invariants (id, payload) VALUES (?1, ?2)",
+            rusqlite::params![id.0.to_string(), blob],
+        )
+        .map_err(|e| {
+            azulejos_core::error::AzulejosError::Storage(format!("invariant register failed: {e}"))
+        })?;
+        Ok(reg)
     }
 
     fn list(&self) -> Vec<RegisteredInvariant> {
@@ -128,12 +129,15 @@ impl InvariantStore for SqliteInvariantStore {
         }) else {
             return Vec::new();
         };
-        rows.filter_map(|r| r.ok())
+        let mut list: Vec<RegisteredInvariant> = rows
+            .filter_map(|r| r.ok())
             .filter_map(|(id_s, blob)| {
                 let reg: RegisteredInvariant = serde_json::from_slice(&blob).ok()?;
                 (reg.id.0.to_string() == id_s).then_some(reg)
             })
-            .collect()
+            .collect();
+        list.sort_by_key(|i| (i.created_epoch, i.id.0));
+        list
     }
 
     fn get(&self, id: InvariantId) -> Option<RegisteredInvariant> {

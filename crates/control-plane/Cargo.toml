@@ -16,7 +16,6 @@ runtime        = { workspace = true }
 state-store    = { workspace = true }
 graph          = { workspace = true }
 messaging      = { workspace = true }
-cell-executor  = { workspace = true }
 policy         = { workspace = true }
 audit          = { workspace = true }
 tokio          = { workspace = true }
@@ -27,7 +26,6 @@ chrono         = { workspace = true }
 uuid           = { workspace = true }
 tracing        = { workspace = true }
 tracing-subscriber = { workspace = true }
-thiserror      = { workspace = true }
 base64         = { workspace = true }
 rusqlite      = { workspace = true }
 anyhow         = { workspace = true }

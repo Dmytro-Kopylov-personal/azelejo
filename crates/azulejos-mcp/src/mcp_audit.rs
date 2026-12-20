@@ -10,8 +10,9 @@ use serde_json::Value;
 const PREVIEW_MAX: usize = 16_384;
 
 /// When `AZULEJOS_MCP_AUDIT_DB` is set to a filesystem path, each completed JSON-RPC request
-/// (with a response) is appended as one row. This survives process restarts; **sandbox runtime
-/// state** (cells, modules, in-memory DB) does not.
+/// (with a response) is appended as one row. This survives process restarts. Ephemeral
+/// `:memory:` sandbox state does not survive restarts; durable sandboxes configured via
+/// `AZULEJOS_MCP_SANDBOX_DATA` persist SQLite state across restarts (excluding in-memory mailboxes).
 pub struct McpAuditLog {
     conn: Mutex<Connection>,
 }

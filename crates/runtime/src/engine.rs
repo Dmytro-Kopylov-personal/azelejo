@@ -15,6 +15,14 @@ use tracing::debug;
 /// Resolution of the wasmtime epoch-interruption ticker.
 const EPOCH_TICK_MS: u64 = 10;
 
+/// Maximum number of compiled WASM modules retained in the in-process JIT cache.
+const MAX_CACHED_MODULES: usize = 256;
+
+/// Upper bounds on structured items returned in a single `WasmOutput`.
+const MAX_OPS_PER_TRANSITION: usize = 1_024;
+const MAX_LOGS_PER_TRANSITION: usize = 256;
+const MAX_EMITTED_MESSAGES_PER_TRANSITION: usize = 256;
+
 // ── WASM I/O types ──────────────────────────────────────────────────────────
 
 /// A single incoming message as seen by the WASM cell.
@@ -94,8 +102,11 @@ struct EpochGuard {
 impl EpochGuard {
     fn acquire(ticker: Arc<(Mutex<EpochTickerState>, Condvar)>) -> Self {
         if let Ok(mut guard) = ticker.0.lock() {
+            let was_idle = guard.active == 0;
             guard.active += 1;
-            ticker.1.notify_one();
+            if was_idle {
+                ticker.1.notify_one();
+            }
         }
         Self { ticker }
     }
@@ -138,18 +149,16 @@ impl Drop for WasmtimeEngine {
 }
 
 impl WasmtimeEngine {
-    /// Create a new engine with fuel metering and epoch interruption enabled.
+    /// Create a new engine with deterministic configuration, fuel metering, and epoch interruption.
     pub fn new() -> Result<Self> {
-        let mut config = wasmtime::Config::new();
-        config.consume_fuel(true);
-        config.epoch_interruption(true);
-        config.cranelift_nan_canonicalization(true);
+        let config = crate::determinism::deterministic_wasmtime_config();
         let engine = wasmtime::Engine::new(&config)
             .map_err(|e| AzulejosError::Internal(format!("wasmtime engine init failed: {e}")))?;
 
         let epoch_ticker = Arc::new((Mutex::new(EpochTickerState::default()), Condvar::new()));
         let ticker_clone = Arc::clone(&epoch_ticker);
         let engine_clone = engine.clone();
+        let tick_interval = Duration::from_millis(EPOCH_TICK_MS);
         let epoch_thread = std::thread::Builder::new()
             .name("azulejos-wasm-epoch".into())
             .spawn(move || {
@@ -168,17 +177,19 @@ impl WasmtimeEngine {
                     if guard.shutdown {
                         break;
                     }
-                    let (g, _) =
-                        match cvar.wait_timeout(guard, Duration::from_millis(EPOCH_TICK_MS)) {
+                    let next_tick = Instant::now() + tick_interval;
+                    while !guard.shutdown && guard.active > 0 {
+                        let now = Instant::now();
+                        if now >= next_tick {
+                            engine_clone.increment_epoch();
+                            break;
+                        }
+                        let remaining = next_tick.saturating_duration_since(now);
+                        let (g, _) = match cvar.wait_timeout(guard, remaining) {
                             Ok(res) => res,
                             Err(_) => return,
                         };
-                    guard = g;
-                    if guard.shutdown {
-                        break;
-                    }
-                    if guard.active > 0 {
-                        engine_clone.increment_epoch();
+                        guard = g;
                     }
                 }
             })
@@ -281,16 +292,21 @@ impl crate::WasmRuntime for WasmtimeEngine {
             .map_err(|e| AzulejosError::Wasm(format!("module compilation failed: {e}")))?;
 
             let m = Arc::new(compiled);
+            Self::ensure_deterministic_module(&m)?;
             // Re-check cache in case another task compiled concurrently
             let mut cache = cache_ref
                 .lock()
                 .map_err(|_| AzulejosError::Internal("module cache lock poisoned".into()))?;
+            if cache.len() >= MAX_CACHED_MODULES && !cache.contains_key(&module_id_clone) {
+                cache.clear();
+            }
             cache
                 .entry(module_id_clone)
                 .or_insert_with(|| Arc::clone(&m));
             m
         };
 
+        // Re-check in case a cached module was somehow inserted without validation.
         Self::ensure_deterministic_module(&module)?;
 
         // Execute synchronously in a blocking thread with wasmtime epoch interruption
@@ -302,8 +318,9 @@ impl crate::WasmRuntime for WasmtimeEngine {
             .time_limit_ms
             .div_ceil(EPOCH_TICK_MS)
             .saturating_add(1);
-        let _epoch_guard = EpochGuard::acquire(Arc::clone(&self.epoch_ticker));
+        let epoch_guard = EpochGuard::acquire(Arc::clone(&self.epoch_ticker));
         let exec_future = tokio::task::spawn_blocking(move || {
+            let _epoch_guard = epoch_guard;
             run_in_wasm(
                 engine_clone,
                 module,
@@ -415,10 +432,10 @@ impl crate::WasmRuntime for WasmtimeEngine {
     }
 }
 
-/// Upper bound on WASM table elements per table to prevent host OOM via `table.grow`.
+/// Upper bound on total WASM table elements across all tables in a Store.
 const MAX_TABLE_ELEMENTS: u32 = 10_000;
 
-/// wasmtime `ResourceLimiter` that enforces per-Store memory and table caps.
+/// wasmtime `ResourceLimiter` that enforces per-Store memory, table, and instance caps.
 ///
 /// Wired via `Store::limiter(|state| state as &mut dyn ResourceLimiter)` so
 /// that every initial allocation and `memory.grow` / `table.grow` instruction
@@ -426,6 +443,8 @@ const MAX_TABLE_ELEMENTS: u32 = 10_000;
 struct MemoryLimiter {
     limit_bytes: usize,
     allocated_bytes: usize,
+    last_memory_delta: usize,
+    allocated_table_elements: u32,
     memory_denied: bool,
 }
 
@@ -440,6 +459,31 @@ impl wasmtime::ResourceLimiter for MemoryLimiter {
         let next_total = self.allocated_bytes.saturating_add(delta);
         if desired <= self.limit_bytes && next_total <= self.limit_bytes {
             self.allocated_bytes = next_total;
+            self.last_memory_delta = delta;
+            Ok(true)
+        } else {
+            self.last_memory_delta = 0;
+            self.memory_denied = true;
+            Ok(false)
+        }
+    }
+
+    fn memory_grow_failed(&mut self, _error: anyhow::Error) -> anyhow::Result<()> {
+        self.allocated_bytes = self.allocated_bytes.saturating_sub(self.last_memory_delta);
+        self.last_memory_delta = 0;
+        Ok(())
+    }
+
+    fn table_growing(
+        &mut self,
+        current: u32,
+        desired: u32,
+        _maximum: Option<u32>,
+    ) -> anyhow::Result<bool> {
+        let delta = desired.saturating_sub(current);
+        let next_total = self.allocated_table_elements.saturating_add(delta);
+        if desired <= MAX_TABLE_ELEMENTS && next_total <= MAX_TABLE_ELEMENTS {
+            self.allocated_table_elements = next_total;
             Ok(true)
         } else {
             self.memory_denied = true;
@@ -447,18 +491,16 @@ impl wasmtime::ResourceLimiter for MemoryLimiter {
         }
     }
 
-    fn table_growing(
-        &mut self,
-        _current: u32,
-        desired: u32,
-        _maximum: Option<u32>,
-    ) -> anyhow::Result<bool> {
-        if desired <= MAX_TABLE_ELEMENTS {
-            Ok(true)
-        } else {
-            self.memory_denied = true;
-            Ok(false)
-        }
+    fn instances(&self) -> usize {
+        1
+    }
+
+    fn memories(&self) -> usize {
+        1
+    }
+
+    fn tables(&self) -> usize {
+        4
     }
 }
 
@@ -477,6 +519,8 @@ fn run_in_wasm(
         MemoryLimiter {
             limit_bytes: usize::try_from(memory_limit_bytes).unwrap_or(usize::MAX),
             allocated_bytes: 0,
+            last_memory_delta: 0,
+            allocated_table_elements: 0,
             memory_denied: false,
         },
     );
@@ -490,12 +534,17 @@ fn run_in_wasm(
     let instance = match wasmtime::Instance::new(&mut store, &module, &[]) {
         Ok(i) => i,
         Err(e) => {
-            if store.data().memory_denied {
+            let is_resource_limit =
+                store.data().memory_denied || e.to_string().contains("resource limit exceeded");
+            if is_resource_limit {
                 return ExecOutcome::Limited {
                     status: TransitionStatus::LimitExceeded {
                         limit: LimitKind::Memory,
                     },
                 };
+            }
+            if e.downcast_ref::<wasmtime::Trap>().is_some() {
+                return classify_wasm_error(e, store.data().memory_denied);
             }
             return ExecOutcome::HostError(format!("Instance::new failed: {e}"));
         }
@@ -530,6 +579,13 @@ fn run_in_wasm(
         Ok(p) => p,
         Err(e) => return classify_wasm_error(e, store.data().memory_denied),
     };
+    if input_len > 0 && input_ptr == 0 {
+        return ExecOutcome::Limited {
+            status: TransitionStatus::LimitExceeded {
+                limit: LimitKind::Memory,
+            },
+        };
+    }
     let input_offset = (input_ptr as u32) as usize;
     if let Err(e) = memory.write(&mut store, input_offset, &input_json) {
         return ExecOutcome::HostError(format!("memory write failed: {e}"));
@@ -562,6 +618,37 @@ fn run_in_wasm(
         Ok(o) => o,
         Err(e) => return ExecOutcome::HostError(format!("WasmOutput deserialise failed: {e}")),
     };
+
+    if wasm_output.ops.len() > MAX_OPS_PER_TRANSITION {
+        return ExecOutcome::Limited {
+            status: TransitionStatus::Failed {
+                reason: format!(
+                    "WasmOutput ops count {} exceeds limit {MAX_OPS_PER_TRANSITION}",
+                    wasm_output.ops.len()
+                ),
+            },
+        };
+    }
+    if wasm_output.logs.len() > MAX_LOGS_PER_TRANSITION {
+        return ExecOutcome::Limited {
+            status: TransitionStatus::Failed {
+                reason: format!(
+                    "WasmOutput logs count {} exceeds limit {MAX_LOGS_PER_TRANSITION}",
+                    wasm_output.logs.len()
+                ),
+            },
+        };
+    }
+    if wasm_output.messages.len() > MAX_EMITTED_MESSAGES_PER_TRANSITION {
+        return ExecOutcome::Limited {
+            status: TransitionStatus::Failed {
+                reason: format!(
+                    "WasmOutput emitted messages count {} exceeds limit {MAX_EMITTED_MESSAGES_PER_TRANSITION}",
+                    wasm_output.messages.len()
+                ),
+            },
+        };
+    }
 
     ExecOutcome::Success {
         ops: wasm_output.ops,
@@ -758,6 +845,178 @@ mod tests {
 
         assert_eq!(
             result.status,
+            TransitionStatus::LimitExceeded {
+                limit: LimitKind::Memory
+            }
+        );
+    }
+
+    fn make_test_input(cell_id: CellId, policy: Policy) -> TransitionInput {
+        let state = CellState {
+            cell_id: cell_id.clone(),
+            revision: 0,
+            data: BTreeMap::new(),
+            digest: ContentDigest::of_json(&BTreeMap::<String, StateValue>::new()).expect("digest"),
+            updated_at: Utc::now(),
+            updated_by: TransitionId::new(),
+        };
+        TransitionInput {
+            cell_id,
+            state_revision_expected: 0,
+            state,
+            policy,
+            messages: vec![],
+            invocation: None,
+            tick: None,
+            context: ExecutionContext {
+                trace_id: TraceId::new(),
+                parent_transition_id: None,
+                triggered_at: Utc::now(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_memory_threads_rejected() {
+        let wat = r#"
+            (module
+              (memory (export "memory") 1 2 shared)
+              (func (export "alloc") (param i32) (result i32) i32.const 1024)
+              (func (export "run") (param i32 i32) (result i64) i64.const 0))
+        "#;
+        assert!(crate::determinism::validate_wasm_replay_contract(wat.as_bytes()).is_err());
+
+        let engine = WasmtimeEngine::new().expect("engine init");
+        let input = make_test_input(CellId::new(), Policy::default_worker().expect("policy"));
+        assert!(engine.execute(input, wat.as_bytes()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn multi_memory_and_relaxed_simd_rejected() {
+        let multi_mem_wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (memory 1)
+              (func (export "alloc") (param i32) (result i32) i32.const 1024)
+              (func (export "run") (param i32 i32) (result i64) i64.const 0))
+        "#;
+        assert!(
+            crate::determinism::validate_wasm_replay_contract(multi_mem_wat.as_bytes()).is_err()
+        );
+
+        let relaxed_simd_wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "alloc") (param i32) (result i32) i32.const 1024)
+              (func (export "run") (param i32 i32) (result i64)
+                (drop (f32x4.relaxed_madd
+                  (v128.const f32x4 1.0 2.0 3.0 4.0)
+                  (v128.const f32x4 1.0 2.0 3.0 4.0)
+                  (v128.const f32x4 1.0 2.0 3.0 4.0)))
+                i64.const 0))
+        "#;
+        assert!(
+            crate::determinism::validate_wasm_replay_contract(relaxed_simd_wat.as_bytes()).is_err()
+        );
+
+        let engine = WasmtimeEngine::new().expect("engine init");
+        let input1 = make_test_input(CellId::new(), Policy::default_worker().expect("policy"));
+        assert!(engine
+            .execute(input1, multi_mem_wat.as_bytes())
+            .await
+            .is_err());
+        let input2 = make_test_input(CellId::new(), Policy::default_worker().expect("policy"));
+        assert!(engine
+            .execute(input2, relaxed_simd_wat.as_bytes())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn cumulative_table_elements_and_count_capped() {
+        let engine = WasmtimeEngine::new().expect("engine init");
+
+        // Two tables each below MAX_TABLE_ELEMENTS (10_000), but sum is 12_000 > 10_000.
+        let cumulative_wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (table 6000 funcref)
+              (table 6000 funcref)
+              (func (export "alloc") (param i32) (result i32) i32.const 1024)
+              (func (export "run") (param i32 i32) (result i64) i64.const 0))
+        "#;
+        let input = make_test_input(CellId::new(), Policy::default_worker().expect("policy"));
+        let res = engine
+            .execute(input, cumulative_wat.as_bytes())
+            .await
+            .expect("returns LimitExceeded");
+        assert_eq!(
+            res.status,
+            TransitionStatus::LimitExceeded {
+                limit: LimitKind::Memory
+            }
+        );
+
+        // Five tables exceeds tables() == 4.
+        let too_many_tables_wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (table 1 funcref)
+              (table 1 funcref)
+              (table 1 funcref)
+              (table 1 funcref)
+              (table 1 funcref)
+              (func (export "alloc") (param i32) (result i32) i32.const 1024)
+              (func (export "run") (param i32 i32) (result i64) i64.const 0))
+        "#;
+        let input2 = make_test_input(CellId::new(), Policy::default_worker().expect("policy"));
+        let res2 = engine
+            .execute(input2, too_many_tables_wat.as_bytes())
+            .await
+            .expect("returns LimitExceeded or HostError");
+        assert_eq!(
+            res2.status,
+            TransitionStatus::LimitExceeded {
+                limit: LimitKind::Memory
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn start_function_trap_is_classified_not_host_error() {
+        let engine = WasmtimeEngine::new().expect("engine init");
+        let wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (func $boom unreachable)
+              (start $boom)
+              (func (export "alloc") (param i32) (result i32) i32.const 1024)
+              (func (export "run") (param i32 i32) (result i64) i64.const 0))
+        "#;
+        let input = make_test_input(CellId::new(), Policy::default_worker().expect("policy"));
+        let res = engine
+            .execute(input, wat.as_bytes())
+            .await
+            .expect("start trap should yield TransitionResult, not HostError");
+        assert!(matches!(res.status, TransitionStatus::Panicked { .. }));
+    }
+
+    #[tokio::test]
+    async fn null_alloc_pointer_is_rejected() {
+        let engine = WasmtimeEngine::new().expect("engine init");
+        let wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "alloc") (param i32) (result i32) i32.const 0)
+              (func (export "run") (param i32 i32) (result i64) i64.const 0))
+        "#;
+        let input = make_test_input(CellId::new(), Policy::default_worker().expect("policy"));
+        let res = engine
+            .execute(input, wat.as_bytes())
+            .await
+            .expect("null alloc should return LimitExceeded::Memory");
+        assert_eq!(
+            res.status,
             TransitionStatus::LimitExceeded {
                 limit: LimitKind::Memory
             }

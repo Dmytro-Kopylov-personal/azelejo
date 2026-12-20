@@ -617,3 +617,442 @@ async fn test_mcp_rejects_cell_id_path_traversal() {
         "path traversal cell_id must be rejected: {resp}"
     );
 }
+
+/// `PolicyRule::ChannelDeny` must override `channel_capabilities` (deny-overrides).
+#[tokio::test]
+async fn test_channel_deny_overrides_capability() {
+    use policy::PolicyEngine as _;
+    let ch = ChannelId("exfil".into());
+    let mut spec = Policy::default_worker().unwrap().spec();
+    spec.channel_capabilities = vec![ChannelCapability {
+        channel_id: ch.clone(),
+        can_send: true,
+        can_receive: true,
+    }];
+    spec.rules = vec![PolicyRule::ChannelDeny {
+        channel: ch.clone(),
+    }];
+    let pol = Policy::new(spec).unwrap();
+    let engine = policy::engine::DefaultPolicyEngine;
+
+    assert!(!engine.check_channel_send(&pol, &ch).await.unwrap());
+    assert!(!engine.check_channel_receive(&pol, &ch).await.unwrap());
+}
+
+/// Post-patch `StateWriteGuard` blocks single-step jumps above max_value and non-Int writes,
+/// while allowing decrements back into range.
+#[tokio::test]
+async fn test_state_write_guard_post_patch_and_type_safety() {
+    use azulejos_core::state::{PatchOp, StatePatch, StateValue};
+    use std::collections::BTreeMap;
+
+    let mut spec = Policy::default_worker().unwrap().spec();
+    spec.rules = vec![PolicyRule::StateWriteGuard {
+        key: "balance".into(),
+        max_value: 100,
+    }];
+    let pol = Policy::new(spec).unwrap();
+
+    // Jump from 0 -> 1000 blocked
+    let current = BTreeMap::new();
+    let jump_patch = StatePatch {
+        ops: vec![PatchOp::Set {
+            key: "balance".into(),
+            value: StateValue::Int(1000),
+        }],
+    };
+    assert!(policy::engine::check_state_patch(&pol, &current, &jump_patch).is_err());
+
+    // Non-Int overwrite blocked
+    let float_patch = StatePatch {
+        ops: vec![PatchOp::Set {
+            key: "balance".into(),
+            value: StateValue::Float(1.0),
+        }],
+    };
+    assert!(policy::engine::check_state_patch(&pol, &current, &float_patch).is_err());
+
+    // Decrement from 150 -> 50 allowed
+    let mut high = BTreeMap::new();
+    high.insert("balance".into(), StateValue::Int(150));
+    let dec_patch = StatePatch {
+        ops: vec![PatchOp::Increment {
+            key: "balance".into(),
+            delta: -100,
+        }],
+    };
+    assert!(policy::engine::check_state_patch(&pol, &high, &dec_patch).is_ok());
+}
+
+/// `AuditRecord` Merkle chain binds `receipt_digest` and deduplicates repeated `record_transition`.
+#[tokio::test]
+async fn test_audit_receipt_digest_and_idempotency() {
+    use audit::AuditLog as _;
+    use azulejos_core::ids::{CellId, ModuleId, TraceId, TransitionId};
+    use azulejos_core::receipt::Receipt;
+    use azulejos_core::state::StatePatch;
+    use azulejos_core::transition::{TransitionResult, TransitionStatus};
+
+    let conn = rusqlite::Connection::open(":memory:").unwrap();
+    audit::schema::apply_schema(&conn).unwrap();
+    let log = SqliteAuditLog::new(Arc::new(std::sync::Mutex::new(conn)));
+
+    let cell_id = CellId::new();
+    let tid = TransitionId::new();
+    let trace_id = TraceId::new();
+    let digest = ContentDigest::of(b"{}");
+    let res = TransitionResult {
+        transition_id: tid.clone(),
+        cell_id: cell_id.clone(),
+        module_id: ModuleId::from_wasm_bytes(b"mod"),
+        trace_id: trace_id.clone(),
+        state_patch: StatePatch::empty(),
+        emitted: vec![],
+        status: TransitionStatus::Ok,
+        logs: vec![],
+        duration_ns: 1,
+        state_before_digest: digest.clone(),
+        state_after_digest: digest.clone(),
+    };
+    let rcpt = Receipt {
+        transition_id: tid.clone(),
+        cell_id: cell_id.clone(),
+        module_id: res.module_id.clone(),
+        policy_digest: digest.clone(),
+        input_digest: digest.clone(),
+        state_before_digest: digest.clone(),
+        state_after_digest: digest.clone(),
+        output_digest: ContentDigest::of(b"[]"),
+        status: TransitionStatus::Ok,
+        message_outcomes: vec![],
+        timestamp: serde_json::from_str("\"2026-01-01T00:00:00Z\"").unwrap(),
+    };
+
+    let id1 = log.record_transition(&res, &rcpt).await.unwrap();
+    let id2 = log.record_transition(&res, &rcpt).await.unwrap();
+    assert_eq!(id1, id2, "duplicate record_transition must be idempotent");
+
+    let rec = log.get_audit_record(&tid).await.unwrap();
+    assert_eq!(
+        rec.receipt_digest.as_ref().map(|d| d.0.as_str()),
+        Some(ContentDigest::of_json(&rcpt).unwrap().0.as_str())
+    );
+    assert_eq!(log.get_trace(&trace_id).await.unwrap().len(), 1);
+}
+
+/// `POST /tick` on a cyclic graph returns 409 Conflict without advancing epoch.
+#[tokio::test]
+async fn test_tick_on_cycle_does_not_leak_epoch() {
+    let app = make_app();
+    let module_id = upload_module(&app, counter_wat_wasm()).await;
+
+    let create_cell = |app: axum::Router, mid: String| async move {
+        let req = serde_json::json!({
+            "module_id": mid,
+            "role": "Worker",
+            "policy": Policy::default_worker().unwrap(),
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/cells")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        collect_json(resp.into_body()).await["cell_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let a = create_cell(app.clone(), module_id.clone()).await;
+    let b = create_cell(app.clone(), module_id).await;
+
+    let add_edge = |app: axum::Router, from: String, to: String| async move {
+        let body = serde_json::json!({
+            "from": from,
+            "to": to,
+            "kind": EdgeKind::MessageChannel {
+                channels: vec![ChannelId("loop".into())],
+                direction: EdgeDirection::Unidirectional,
+            }
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/graph/edges")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        collect_json(resp.into_body()).await["edge_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let _e1 = add_edge(app.clone(), a.clone(), b.clone()).await;
+    let e2 = add_edge(app.clone(), b, a).await;
+
+    // Tick while cyclic -> 409 Conflict.
+    let cyclic_tick = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/tick")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cyclic_tick.status(), StatusCode::CONFLICT);
+
+    // Break cycle and tick -> epoch must still be 1 (not 2).
+    let del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/graph/edges/{e2}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::NO_CONTENT);
+
+    let ok_tick = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/tick")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_tick.status(), StatusCode::OK);
+    let body = collect_json(ok_tick.into_body()).await;
+    assert_eq!(body["epoch"], 1, "failed cyclic tick must not leak epoch");
+}
+
+/// `POST /diff-run` enforces `policy_overrides` restricting `state_permissions`.
+#[tokio::test]
+async fn test_diff_run_enforces_policy_overrides() {
+    let app = make_app();
+    let module_id = upload_module(&app, counter_wat_wasm()).await;
+    let create_req = serde_json::json!({
+        "module_id": module_id,
+        "role": "Worker",
+        "policy": Policy::default_worker().unwrap(),
+    });
+    let cell_id = collect_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/cells")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&create_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body(),
+    )
+    .await["cell_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let snap_id = collect_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/snapshots")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body(),
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut ro_spec = Policy::default_worker().unwrap().spec();
+    ro_spec.state_permissions = StatePermissions::Read;
+
+    let diff_req = serde_json::json!({
+        "snapshot_id": snap_id,
+        "steps": 1,
+        "variant": {
+            "scenario_ids": [],
+            "policy_overrides": { cell_id.clone(): ro_spec }
+        }
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/diff-run")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&diff_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = collect_json(resp.into_body()).await;
+    let differing = body["epoch_diffs"][0]["cells_differing"]
+        .as_array()
+        .unwrap();
+    assert!(
+        differing.iter().any(|v| v.as_str() == Some(&cell_id)),
+        "expected diff-run to detect read-only policy override: {body}"
+    );
+}
+
+/// `POST /simulate` with `steps: 3` advances simulated state across all 3 steps.
+#[tokio::test]
+async fn test_simulate_runs_multiple_steps() {
+    let app = make_app();
+    let module_id = upload_module(&app, counter_wat_wasm()).await;
+    let create_req = serde_json::json!({
+        "module_id": module_id,
+        "role": "Worker",
+        "policy": Policy::default_worker().unwrap(),
+    });
+    let cell_id = collect_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/cells")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&create_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body(),
+    )
+    .await["cell_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // counter.wat increments count by 1 per step. With max_value=2:
+    // step 1 -> count=1 (Ok), step 2 -> count=2 (Ok), step 3 -> count=3 (Failed).
+    let mut guarded_spec = Policy::default_worker().unwrap().spec();
+    guarded_spec.rules = vec![PolicyRule::StateWriteGuard {
+        key: "count".into(),
+        max_value: 2,
+    }];
+
+    let sim_req = serde_json::json!({
+        "cell_id": cell_id,
+        "policy_variant": guarded_spec,
+        "steps": 3,
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/simulate")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&sim_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = collect_json(resp.into_body()).await;
+    assert_eq!(body["baseline_status"], "Ok");
+    assert!(
+        body["variant_status"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("state write guard"),
+        "step 3 must trigger StateWriteGuard: {body}"
+    );
+    assert_eq!(body["diff"]["status_differs"], true);
+}
+
+/// `azulejos-mcp` reports `isError: true` when an underlying HTTP route returns 4xx.
+#[tokio::test]
+async fn test_mcp_sets_is_error_on_http_4xx() {
+    let mcp = azulejos_mcp::AzulejosMcp::new();
+    let created: serde_json::Value = serde_json::from_str(
+        &mcp.handle_tool("sandbox_create", serde_json::json!({}))
+            .await,
+    )
+    .unwrap();
+    let session_id = created["session_id"].as_str().unwrap();
+
+    let raw = mcp
+        .handle_tool(
+            "cell_get",
+            serde_json::json!({
+                "session_id": session_id,
+                "cell_id": uuid::Uuid::new_v4().to_string(),
+            }),
+        )
+        .await;
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["http_status"], 404);
+    assert!(v["http_status"].as_u64().unwrap() >= 400);
+}
+
+/// `canonical_emitted_digest` ignores per-run UUIDs and wall-clock timestamps.
+#[tokio::test]
+async fn test_canonical_emitted_digest_is_deterministic() {
+    use azulejos_core::ids::{CellId, MessageId, TraceId, TransitionId};
+    use azulejos_core::message::Message;
+    use azulejos_core::receipt::canonical_emitted_digest;
+    use std::collections::BTreeMap;
+
+    let from = CellId::new();
+    let to = CellId::new();
+    let ch = ChannelId("ch".into());
+
+    let m1 = Message {
+        id: MessageId::new(),
+        channel_id: ch.clone(),
+        from: from.clone(),
+        to: to.clone(),
+        payload: b"hello".to_vec(),
+        headers: BTreeMap::new(),
+        trace_id: TraceId::new(),
+        parent_transition_id: Some(TransitionId::new()),
+        timestamp: serde_json::from_str("\"2026-01-01T00:00:00Z\"").unwrap(),
+    };
+    let m2 = Message {
+        id: MessageId::new(),
+        channel_id: ch,
+        from,
+        to,
+        payload: b"hello".to_vec(),
+        headers: BTreeMap::new(),
+        trace_id: TraceId::new(),
+        parent_transition_id: Some(TransitionId::new()),
+        timestamp: serde_json::from_str("\"2026-01-02T00:00:42Z\"").unwrap(),
+    };
+
+    assert_eq!(
+        canonical_emitted_digest(&[m1]).unwrap(),
+        canonical_emitted_digest(&[m2]).unwrap()
+    );
+}

@@ -30,3 +30,30 @@ pub struct Receipt {
     // v0: unsigned
     // later: pub signature: Option<Signature>
 }
+
+#[derive(Serialize)]
+struct CanonicalEmittedMessage<'a> {
+    from: &'a CellId,
+    to: &'a CellId,
+    channel_id: &'a crate::ids::ChannelId,
+    payload: &'a [u8],
+    headers: &'a std::collections::BTreeMap<String, String>,
+}
+
+/// Deterministic digest of emitted messages, excluding non-deterministic
+/// per-run IDs (`id`, `trace_id`, `parent_transition_id`) and wall-clock `timestamp`.
+pub fn canonical_emitted_digest(
+    emitted: &[crate::message::Message],
+) -> crate::error::Result<ContentDigest> {
+    let canonical: Vec<CanonicalEmittedMessage<'_>> = emitted
+        .iter()
+        .map(|m| CanonicalEmittedMessage {
+            from: &m.from,
+            to: &m.to,
+            channel_id: &m.channel_id,
+            payload: &m.payload,
+            headers: &m.headers,
+        })
+        .collect();
+    ContentDigest::of_json(&canonical).map_err(crate::error::AzulejosError::Serialization)
+}

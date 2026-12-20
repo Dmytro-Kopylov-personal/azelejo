@@ -58,6 +58,19 @@ pub async fn create_cell(
     let canonical_policy = Policy::new(req.policy.spec())
         .map_err(|e| ApiError::bad_request(format!("invalid policy spec: {e}")))?;
 
+    // Validate initial state before registering the cell so invalid floats return 400.
+    let initial_patch = if let Some(initial_data) = req.initial_state {
+        let mut ops = Vec::with_capacity(initial_data.len());
+        for (k, mut v) in initial_data {
+            v.validate_and_normalize()
+                .map_err(|e| ApiError::bad_request(format!("invalid initial_state: {e}")))?;
+            ops.push(azulejos_core::state::PatchOp::Set { key: k, value: v });
+        }
+        Some(StatePatch { ops })
+    } else {
+        None
+    };
+
     let cell_id = CellId::new();
     let cell_role = req.role.clone();
     let cell = Cell {
@@ -82,16 +95,10 @@ pub async fn create_cell(
         .map_err(ApiError::from)?;
 
     // Commit initial state if provided
-    if let Some(initial_data) = req.initial_state {
-        let initial_patch = StatePatch {
-            ops: initial_data
-                .into_iter()
-                .map(|(k, v)| azulejos_core::state::PatchOp::Set { key: k, value: v })
-                .collect(),
-        };
+    if let Some(patch) = initial_patch {
         state
             .state_store
-            .commit(&cell_id, initial_patch, 0, TransitionId::new())
+            .commit(&cell_id, patch, 0, TransitionId::new())
             .await
             .map_err(ApiError::from)?;
     }
@@ -305,20 +312,16 @@ pub async fn invoke_cell(
         }
         .await;
 
-    // Always reset to Idle once the state commit has completed or any step failed.
-    if let Err(err) = state
-        .cell_registry
-        .update_status(&cell_id, CellStatus::Idle)
-        .await
-    {
-        tracing::error!(cell_id = %cell_id, error = %err, "failed to reset cell to Idle");
+    // Release Running back to Idle without overwriting a concurrent Terminated/Suspended state.
+    if let Err(err) = state.cell_registry.release_running(&cell_id).await {
+        tracing::error!(cell_id = %cell_id, error = %err, "failed to release Running status");
     }
 
     let (cell, result) = claimed_outcome?;
 
-    // Compute output_digest over the emitted messages the cell declared —
-    // separating intent (what the cell said it wanted) from delivery reality.
-    let output_digest = ContentDigest::of_json(&result.emitted)
+    // Compute deterministic output_digest over the emitted messages the cell declared —
+    // excluding per-run UUIDs and wall-clock timestamps.
+    let output_digest = azulejos_core::receipt::canonical_emitted_digest(&result.emitted)
         .map_err(|e| ApiError::internal(format!("output digest error: {e}")))?;
 
     let receipt = Receipt {
@@ -423,7 +426,7 @@ pub async fn terminate_cell(
     Path(id_str): Path<String>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let cell_id = parse_cell_id(&id_str)?;
-    // Verify cell exists
+    // Verify cell exists (terminate is idempotent).
     state
         .cell_registry
         .get(&cell_id)
@@ -469,12 +472,17 @@ pub async fn update_cell_policy(
     Json(spec): Json<PolicySpec>,
 ) -> Result<Json<Policy>, ApiError> {
     let cell_id = parse_cell_id(&id_str)?;
-    // Verify cell exists
-    state
+    // Verify cell exists and is not Terminated.
+    let cell = state
         .cell_registry
         .get(&cell_id)
         .await
         .map_err(ApiError::from)?;
+    if matches!(cell.status, CellStatus::Terminated) {
+        return Err(ApiError::conflict(
+            "cannot update policy of a Terminated cell",
+        ));
+    }
 
     let new_policy = Policy::new(spec)
         .map_err(|e| ApiError::bad_request(format!("invalid policy spec: {e}")))?;

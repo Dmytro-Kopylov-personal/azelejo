@@ -42,7 +42,7 @@
 //! }
 //! ```
 //!
-//! Supported `op` values: `"set"`, `"delete"`, `"increment"`.
+//! Supported `op` values: `"set"`, `"delete"`, `"increment"`, `"append"`.
 //! `"increment"` requires a numeric `"delta"`.
 
 #![no_std]
@@ -123,7 +123,14 @@ unsafe impl core::alloc::GlobalAlloc for BumpAllocator {
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    loop {}
+    #[cfg(target_arch = "wasm32")]
+    {
+        core::arch::wasm32::unreachable();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        loop {}
+    }
 }
 
 // ── Input / Output types ─────────────────────────────────────────────────────
@@ -185,9 +192,25 @@ pub unsafe extern "C" fn alloc(size: u32) -> *mut u8 {
 /// Returns a packed i64: `(out_ptr << 32) | out_len`.
 #[no_mangle]
 pub unsafe extern "C" fn run(ptr: u32, len: u32) -> i64 {
-    let input_bytes = core::slice::from_raw_parts(ptr as *const u8, len as usize);
+    if ptr == 0 && len > 0 {
+        let output = WasmOutput {
+            ops: vec![],
+            logs: vec![String::from("error: host passed null input pointer")],
+        };
+        let json_bytes: Vec<u8> = serde_json::to_vec(&output).unwrap_or_default();
+        let out_len = json_bytes.len() as i64;
+        let out_ptr = json_bytes.as_ptr() as i64;
+        core::mem::forget(json_bytes);
+        return (out_ptr << 32) | out_len;
+    }
 
-    // Parse input — on error, emit an error log and no-op ops
+    let input_bytes = if len == 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(ptr as *const u8, len as usize)
+    };
+
+    // Parse input — on error, default count and epoch to 0 and continue incrementing.
     let (count, epoch) = match serde_json::from_slice::<WasmInput>(input_bytes) {
         Ok(input) => {
             let count = input

@@ -423,26 +423,30 @@
       try {
         // Fetch graph edges
         const edgesRes = await fetch('/graph/edges');
+        if (!edgesRes.ok) throw new Error(`HTTP ${edgesRes.status} loading edges`);
         const edgesData = await edgesRes.json();
-        
-        edges = edgesData.map(e => {
-          let label = '';
-          if (e.kind && e.kind.MessageChannel) {
-            label = e.kind.MessageChannel.channels.join(', ');
-          }
-          return {
-            id: e.id,
-            from: e.from_cell,
-            to: e.to_cell,
-            label: label
-          };
-        });
-        
+
+        edges = edgesData
+          .filter(e => e.active !== false)
+          .map(e => {
+            let label = '';
+            if (e.kind && e.kind.type === 'message_channel' && Array.isArray(e.kind.channels)) {
+              label = e.kind.channels.join(', ');
+            }
+            return {
+              id: e.id,
+              from: e.from,
+              to: e.to,
+              label: label
+            };
+          });
+
         edgesDataset.clear();
         edgesDataset.add(edges);
 
         // Fetch cells and status
         const cellsRes = await fetch('/cells');
+        if (!cellsRes.ok) throw new Error(`HTTP ${cellsRes.status} loading cells`);
         cells = await cellsRes.json();
 
         // Refresh UI components
@@ -460,6 +464,7 @@
     async function refreshLiveStatus() {
       try {
         const historyRes = await fetch('/tick-history?limit=100');
+        if (!historyRes.ok) throw new Error(`HTTP ${historyRes.status} loading tick-history`);
         tickHistory = await historyRes.json();
 
         elTickHistoryCnt.innerText = `${tickHistory.length} epochs`;
@@ -493,6 +498,7 @@
     async function updateNetworkGraph() {
       // Re-query cells to check current role / status
       const cellsRes = await fetch('/cells');
+      if (!cellsRes.ok) throw new Error(`HTTP ${cellsRes.status} loading cells`);
       cells = await cellsRes.json();
 
       const epochRecord = tickHistory.find(h => h.epoch === selectedEpoch);
@@ -517,7 +523,6 @@
         }
 
         // Apply visual states based on selected epoch outcomes
-        let borderHighlight = border;
         let shadowColor = color;
         
         if (epochRecord) {
@@ -555,8 +560,12 @@
         };
       });
 
-      nodesDataset.clear();
-      nodesDataset.add(nodes);
+      const nextIds = new Set(nodes.map(n => n.id));
+      const staleIds = nodesDataset.getIds().filter(id => !nextIds.has(id));
+      if (staleIds.length > 0) {
+        nodesDataset.remove(staleIds);
+      }
+      nodesDataset.update(nodes);
     }
 
     // Dynamic reconstruction of Cell State at a specific epoch
@@ -606,6 +615,9 @@
       if (!patch || !patch.ops) return state;
       let nextState = JSON.parse(JSON.stringify(state)); // deep copy
       for (let op of patch.ops) {
+        if (op.key === '__proto__' || op.key === 'constructor' || op.key === 'prototype') {
+          continue;
+        }
         if (op.op === 'set' || op.op === 'Set') {
           nextState[op.key] = op.value;
         } else if (op.op === 'delete' || op.op === 'Delete') {
@@ -781,16 +793,28 @@
           switchToHistoryMode(r.epoch);
         });
 
-        item.innerHTML = `
-          <div class="flex justify-between items-center text-xs">
-            <span class="font-bold text-slate-100 mono">Epoch ${r.epoch.toString().padStart(3, '0')}</span>
-            <span class="text-slate-400 font-medium">active: ${activeNodes} cells</span>
-          </div>
-          <div class="flex justify-between text-[10px] text-slate-500 mono">
-            <span>fails: ${failedNodes}</span>
-            <span>drops: ${r.dropped_messages.length} msgs</span>
-          </div>
-        `;
+        const headerRow = document.createElement('div');
+        headerRow.className = 'flex justify-between items-center text-xs';
+        const epochEl = document.createElement('span');
+        epochEl.className = 'font-bold text-slate-100 mono';
+        epochEl.textContent = `Epoch ${r.epoch.toString().padStart(3, '0')}`;
+        const activeEl = document.createElement('span');
+        activeEl.className = 'text-slate-400 font-medium';
+        activeEl.textContent = `active: ${activeNodes} cells`;
+        headerRow.appendChild(epochEl);
+        headerRow.appendChild(activeEl);
+
+        const metaRow = document.createElement('div');
+        metaRow.className = 'flex justify-between text-[10px] text-slate-500 mono';
+        const failsEl = document.createElement('span');
+        failsEl.textContent = `fails: ${failedNodes}`;
+        const dropsEl = document.createElement('span');
+        dropsEl.textContent = `drops: ${r.dropped_messages.length} msgs`;
+        metaRow.appendChild(failsEl);
+        metaRow.appendChild(dropsEl);
+
+        item.appendChild(headerRow);
+        item.appendChild(metaRow);
         
         elEpochListItems.appendChild(item);
       });
@@ -852,6 +876,13 @@
             // Automatically switch back to live to observe outcome
             switchToLiveMode();
           } else {
+            if (playInterval) {
+              clearInterval(playInterval);
+              playInterval = null;
+              elVcrPlayIcon.className = "fa-solid fa-play text-sm ml-0.5";
+              elVcrPlay.classList.remove('bg-fuchsia-500', 'glow-magenta');
+              elVcrPlay.classList.add('bg-cyan-500', 'glow-cyan');
+            }
             alert(`Tick failed (${res.status}): ${res.statusText}`);
           }
         } catch(e) {

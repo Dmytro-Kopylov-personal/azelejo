@@ -32,6 +32,12 @@ pub trait CellRegistry: Send + Sync {
     /// two concurrent invoke requests both observe `Idle` before either sets `Running`.
     async fn try_claim_running(&self, id: &CellId) -> Result<()>;
 
+    /// Atomically transition `Running -> Idle` only if the cell is currently `Running`.
+    ///
+    /// Prevents completion handlers from overwriting a concurrent `Terminated`
+    /// or `Suspended` status back to `Idle`.
+    async fn release_running(&self, id: &CellId) -> Result<()>;
+
     /// Replace all cells with the provided snapshot data.
     ///
     /// Clears all existing cells then re-registers the provided cells verbatim.
@@ -81,13 +87,20 @@ impl CellRegistry for InMemoryCellRegistry {
     }
 
     async fn list(&self) -> Result<Vec<Cell>> {
-        Ok(self.cells.read().await.values().cloned().collect())
+        let mut cells: Vec<Cell> = self.cells.read().await.values().cloned().collect();
+        cells.sort_by_key(|c| c.id.0);
+        Ok(cells)
     }
 
     async fn update_status(&self, id: &CellId, status: CellStatus) -> Result<()> {
         let mut map = self.cells.write().await;
         match map.get_mut(id) {
             Some(cell) => {
+                if cell.status == CellStatus::Terminated && status != CellStatus::Terminated {
+                    return Err(AzulejosError::InvalidLifecycleTransition(format!(
+                        "cannot transition terminated cell {id} to {status:?}"
+                    )));
+                }
                 cell.status = status;
                 Ok(())
             }
@@ -107,6 +120,16 @@ impl CellRegistry for InMemoryCellRegistry {
                 Ok(())
             }
         }
+    }
+
+    async fn release_running(&self, id: &CellId) -> Result<()> {
+        let mut map = self.cells.write().await;
+        if let Some(cell) = map.get_mut(id) {
+            if cell.status == CellStatus::Running {
+                cell.status = CellStatus::Idle;
+            }
+        }
+        Ok(())
     }
 
     async fn restore_all(&self, cells: Vec<Cell>) -> Result<()> {
@@ -241,7 +264,7 @@ impl CellRegistry for SqliteCellRegistry {
             .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
 
         let mut stmt = conn
-            .prepare("SELECT id, module_id, policy_json, role, status FROM cells")
+            .prepare("SELECT id, module_id, policy_json, role, status FROM cells ORDER BY id ASC")
             .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
         let rows: Vec<(String, String, String, String, String)> = stmt
@@ -266,25 +289,44 @@ impl CellRegistry for SqliteCellRegistry {
     }
 
     async fn update_status(&self, id: &CellId, status: CellStatus) -> Result<()> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
         let id_str = cid_str(id);
-        let status_json = serde_json::to_string(&status)?;
 
-        let affected = conn
-            .execute(
-                "UPDATE cells SET status = ? WHERE id = ?",
-                rusqlite::params![&status_json, &id_str],
-            )
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
-        if affected == 0 {
-            Err(AzulejosError::CellNotFound(id_str))
-        } else {
-            Ok(())
+        let current_json: String =
+            match tx.query_row("SELECT status FROM cells WHERE id = ?", [&id_str], |row| {
+                row.get(0)
+            }) {
+                Ok(s) => s,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    return Err(AzulejosError::CellNotFound(id_str));
+                }
+                Err(e) => return Err(AzulejosError::Storage(e.to_string())),
+            };
+
+        let current: CellStatus = serde_json::from_str(&current_json)?;
+        if current == CellStatus::Terminated && status != CellStatus::Terminated {
+            return Err(AzulejosError::InvalidLifecycleTransition(format!(
+                "cannot transition terminated cell {id_str} to {status:?}"
+            )));
         }
+
+        let status_json = serde_json::to_string(&status)?;
+        tx.execute(
+            "UPDATE cells SET status = ? WHERE id = ?",
+            rusqlite::params![&status_json, &id_str],
+        )
+        .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+        tx.commit()
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+        Ok(())
     }
 
     async fn try_claim_running(&self, id: &CellId) -> Result<()> {
@@ -358,6 +400,23 @@ impl CellRegistry for SqliteCellRegistry {
         tx.commit()
             .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
+        Ok(())
+    }
+
+    async fn release_running(&self, id: &CellId) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AzulejosError::Storage("mutex poisoned".to_string()))?;
+        let id_str = cid_str(id);
+        let running_json = serde_json::to_string(&CellStatus::Running)?;
+        let idle_json = serde_json::to_string(&CellStatus::Idle)?;
+
+        conn.execute(
+            "UPDATE cells SET status = ? WHERE id = ? AND status = ?",
+            rusqlite::params![&idle_json, &id_str, &running_json],
+        )
+        .map_err(|e| AzulejosError::Storage(e.to_string()))?;
         Ok(())
     }
 

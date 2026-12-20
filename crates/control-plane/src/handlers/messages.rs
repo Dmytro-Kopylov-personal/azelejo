@@ -64,6 +64,15 @@ pub async fn publish_message(
         .get(&req.from)
         .await
         .map_err(ApiError::from)?;
+    if matches!(
+        from_cell.status,
+        azulejos_core::cell::CellStatus::Terminated
+    ) {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "sender cell is Terminated" })),
+        ));
+    }
     if matches!(from_cell.role, azulejos_core::graph::NodeRole::Actuator) {
         return Ok((
             StatusCode::FORBIDDEN,
@@ -100,19 +109,6 @@ pub async fn publish_message(
         return Ok((
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "route not permitted by graph policy" })),
-        ));
-    }
-
-    // Phase 5: enforce recipient mailbox capacity.
-    let current_len = state
-        .messaging
-        .mailbox_len(&req.to)
-        .await
-        .map_err(ApiError::from)?;
-    if current_len >= to_cell.policy.mailbox_capacity {
-        return Ok((
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({ "error": "recipient mailbox is full" })),
         ));
     }
 
@@ -157,11 +153,24 @@ pub async fn publish_message(
 
     let message_id = message.id.0.to_string();
 
+    // Atomically enforce recipient mailbox capacity and enqueue under the mailbox write lock.
     let outcome = state
         .messaging
-        .publish(message)
+        .publish_bounded(message, to_cell.policy.mailbox_capacity)
         .await
         .map_err(ApiError::from)?;
+
+    if matches!(
+        outcome.status,
+        azulejos_core::message::MessageDeliveryStatus::Dropped(
+            azulejos_core::message::DropReason::MailboxFull
+        )
+    ) {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "recipient mailbox is full" })),
+        ));
+    }
 
     tracing::debug!(
         message_id = %message_id,

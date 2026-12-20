@@ -43,9 +43,20 @@ impl Default for InMemoryModuleStore {
     }
 }
 
+fn verify_module_digest(id: &ModuleId, bytes: &[u8]) -> Result<()> {
+    let actual = ModuleId::from_wasm_bytes(bytes);
+    if actual != *id {
+        return Err(AzulejosError::Wasm(
+            "module_id does not match SHA-256 of wasm bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl ModuleStore for InMemoryModuleStore {
     async fn store(&self, id: &ModuleId, bytes: Vec<u8>) -> Result<()> {
+        verify_module_digest(id, &bytes)?;
         self.modules.write().await.insert(id.clone(), bytes);
         Ok(())
     }
@@ -79,14 +90,14 @@ impl SqliteModuleStore {
         {
             let db = conn
                 .lock()
-                .map_err(|_| AzulejosError::Internal("sqlite lock poisoned".into()))?;
+                .map_err(|_| AzulejosError::Storage("sqlite lock poisoned".into()))?;
             db.execute_batch(
                 "CREATE TABLE IF NOT EXISTS wasm_modules (
                     id    TEXT PRIMARY KEY,
                     bytes BLOB NOT NULL
                 );",
             )
-            .map_err(|e| AzulejosError::Internal(format!("wasm_modules schema: {e}")))?;
+            .map_err(|e| AzulejosError::Storage(format!("wasm_modules schema: {e}")))?;
         }
         Ok(Self { conn })
     }
@@ -95,17 +106,18 @@ impl SqliteModuleStore {
 #[async_trait::async_trait]
 impl ModuleStore for SqliteModuleStore {
     async fn store(&self, id: &ModuleId, bytes: Vec<u8>) -> Result<()> {
+        verify_module_digest(id, &bytes)?;
         let conn = Arc::clone(&self.conn);
         let id_str = id.0.clone();
         tokio::task::spawn_blocking(move || {
             let db = conn
                 .lock()
-                .map_err(|_| AzulejosError::Internal("sqlite lock poisoned".into()))?;
+                .map_err(|_| AzulejosError::Storage("sqlite lock poisoned".into()))?;
             db.execute(
                 "INSERT OR IGNORE INTO wasm_modules (id, bytes) VALUES (?1, ?2)",
                 rusqlite::params![id_str, bytes],
             )
-            .map_err(|e| AzulejosError::Internal(format!("module store insert: {e}")))?;
+            .map_err(|e| AzulejosError::Storage(format!("module store insert: {e}")))?;
             Ok(())
         })
         .await
@@ -118,7 +130,7 @@ impl ModuleStore for SqliteModuleStore {
         tokio::task::spawn_blocking(move || {
             let db = conn
                 .lock()
-                .map_err(|_| AzulejosError::Internal("sqlite lock poisoned".into()))?;
+                .map_err(|_| AzulejosError::Storage("sqlite lock poisoned".into()))?;
             let bytes: Option<Vec<u8>> = db
                 .query_row(
                     "SELECT bytes FROM wasm_modules WHERE id = ?1",
@@ -126,7 +138,7 @@ impl ModuleStore for SqliteModuleStore {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(|e| AzulejosError::Internal(format!("module load: {e}")))?;
+                .map_err(|e| AzulejosError::Storage(format!("module load: {e}")))?;
             bytes.ok_or(AzulejosError::ModuleNotFound(id_str))
         })
         .await
@@ -139,14 +151,14 @@ impl ModuleStore for SqliteModuleStore {
         tokio::task::spawn_blocking(move || {
             let db = conn
                 .lock()
-                .map_err(|_| AzulejosError::Internal("sqlite lock poisoned".into()))?;
+                .map_err(|_| AzulejosError::Storage("sqlite lock poisoned".into()))?;
             let count: i64 = db
                 .query_row(
                     "SELECT COUNT(*) FROM wasm_modules WHERE id = ?1",
                     rusqlite::params![id_str],
                     |row| row.get(0),
                 )
-                .map_err(|e| AzulejosError::Internal(format!("module exists: {e}")))?;
+                .map_err(|e| AzulejosError::Storage(format!("module exists: {e}")))?;
             Ok(count > 0)
         })
         .await

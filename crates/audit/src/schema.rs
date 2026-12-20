@@ -18,6 +18,7 @@ pub fn apply_schema(conn: &rusqlite::Connection) -> Result<()> {
             event_type          TEXT NOT NULL,
             payload_json        TEXT NOT NULL,
             prev_record_digest  TEXT,
+            receipt_digest      TEXT,
             created_at          TEXT NOT NULL
         );
 
@@ -35,37 +36,49 @@ pub fn apply_schema(conn: &rusqlite::Connection) -> Result<()> {
             timestamp             TEXT NOT NULL
         );
 
-        CREATE INDEX IF NOT EXISTS idx_audit_trace   ON audit_records(trace_id);
-        CREATE INDEX IF NOT EXISTS idx_audit_cell    ON audit_records(cell_id);
-        CREATE INDEX IF NOT EXISTS idx_receipts_cell ON receipts(cell_id);
+        CREATE INDEX IF NOT EXISTS idx_audit_trace      ON audit_records(trace_id);
+        CREATE INDEX IF NOT EXISTS idx_audit_cell       ON audit_records(cell_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_transition ON audit_records(transition_id);
+        CREATE INDEX IF NOT EXISTS idx_receipts_cell    ON receipts(cell_id);
         ",
     )
     .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
     // Idempotent column migrations for databases created with older schemas.
+    add_column_if_missing(conn, "audit_records", "prev_record_digest", "TEXT")?;
+    add_column_if_missing(conn, "audit_records", "receipt_digest", "TEXT")?;
     add_column_if_missing(
         conn,
-        "ALTER TABLE audit_records ADD COLUMN prev_record_digest TEXT",
-    )?;
-    add_column_if_missing(
-        conn,
-        "ALTER TABLE receipts ADD COLUMN message_outcomes_json TEXT NOT NULL DEFAULT '[]'",
+        "receipts",
+        "message_outcomes_json",
+        "TEXT NOT NULL DEFAULT '[]'",
     )?;
 
     Ok(())
 }
 
-fn add_column_if_missing(conn: &rusqlite::Connection, sql: &str) -> Result<()> {
-    match conn.execute(sql, []) {
-        Ok(_) => Ok(()),
-        Err(rusqlite::Error::SqliteFailure(ref err, ref msg))
-            if err.code == rusqlite::ErrorCode::Unknown
-                && msg
-                    .as_deref()
-                    .is_some_and(|m| m.to_lowercase().contains("duplicate column")) =>
-        {
-            Ok(())
-        }
-        Err(e) => Err(AzulejosError::Storage(e.to_string())),
+fn add_column_if_missing(
+    conn: &rusqlite::Connection,
+    table: &str,
+    column: &str,
+    column_def: &str,
+) -> Result<()> {
+    let pragma_sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn
+        .prepare(&pragma_sql)
+        .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+    let existing: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| AzulejosError::Storage(e.to_string()))?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+
+    if existing.iter().any(|name| name == column) {
+        return Ok(());
     }
+
+    let alter_sql = format!("ALTER TABLE {table} ADD COLUMN {column} {column_def}");
+    conn.execute(&alter_sql, [])
+        .map_err(|e| AzulejosError::Storage(e.to_string()))?;
+    Ok(())
 }

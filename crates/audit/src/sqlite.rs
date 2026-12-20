@@ -67,6 +67,12 @@ impl crate::AuditLog for SqliteAuditLog {
         result: &TransitionResult,
         receipt: &Receipt,
     ) -> Result<AuditId> {
+        if result.transition_id != receipt.transition_id || result.cell_id != receipt.cell_id {
+            return Err(AzulejosError::Internal(
+                "audit record_transition mismatch between result and receipt IDs".into(),
+            ));
+        }
+
         let audit_id = AuditId::new();
         debug!(
             audit_id = %audit_id.0,
@@ -81,6 +87,9 @@ impl crate::AuditLog for SqliteAuditLog {
         let trace_id_str = result.trace_id.0.to_string();
         let event_type = transition_status_to_event_type(&result.status);
         let payload_json = serde_json::to_string(result)?;
+        let receipt_digest = ContentDigest::of_json(receipt)
+            .map_err(AzulejosError::Serialization)?
+            .0;
         let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
 
         // Receipt fields
@@ -104,14 +113,38 @@ impl crate::AuditLog for SqliteAuditLog {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
+        // Idempotency guard: if this transition was already recorded, return its AuditId
+        // without creating a duplicate row or forking the Merkle chain.
+        if let Some(existing_id_str) = tx
+            .query_row(
+                "SELECT id FROM audit_records WHERE transition_id = ?",
+                [&transition_id_str],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| AzulejosError::Storage(e.to_string()))?
+        {
+            return parse_audit_id(&existing_id_str);
+        }
+
         // Query the most recent audit record for this cell in insertion order to build the Merkle chain.
         let prev_digest: Option<String> = {
+            #[allow(clippy::type_complexity)]
             let prev_row: std::result::Result<
-                Option<(String, String, String, String, String, Option<String>, String)>,
+                Option<(
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    String,
+                )>,
                 _,
             > = tx
                 .query_row(
-                    "SELECT id, cell_id, transition_id, trace_id, event_type, prev_record_digest, created_at \
+                    "SELECT id, cell_id, transition_id, trace_id, event_type, prev_record_digest, receipt_digest, created_at \
                      FROM audit_records WHERE cell_id = ? ORDER BY rowid DESC LIMIT 1",
                     [&cell_id_str],
                     |row| {
@@ -122,7 +155,8 @@ impl crate::AuditLog for SqliteAuditLog {
                             row.get::<_, String>(3)?,
                             row.get::<_, String>(4)?,
                             row.get::<_, Option<String>>(5)?,
-                            row.get::<_, String>(6)?,
+                            row.get::<_, Option<String>>(6)?,
+                            row.get::<_, String>(7)?,
                         ))
                     },
                 )
@@ -131,7 +165,7 @@ impl crate::AuditLog for SqliteAuditLog {
 
             match prev_row? {
                 None => None,
-                Some((id_s, cid_s, tid_s, trid_s, evt, prd, ts)) => {
+                Some((id_s, cid_s, tid_s, trid_s, evt, prd, rcd, ts)) => {
                     let prev_record = AuditRecord {
                         id: parse_audit_id(&id_s)?,
                         cell_id: parse_cell_id(&cid_s)?,
@@ -140,6 +174,7 @@ impl crate::AuditLog for SqliteAuditLog {
                         event_type: evt,
                         created_at: parse_timestamp(&ts)?,
                         prev_record_digest: prd.map(ContentDigest),
+                        receipt_digest: rcd.map(ContentDigest),
                     };
                     let digest = ContentDigest::of_json(&prev_record)
                         .map_err(|e| AzulejosError::Storage(format!("chain digest error: {e}")))?;
@@ -150,8 +185,8 @@ impl crate::AuditLog for SqliteAuditLog {
 
         tx.execute(
             "INSERT INTO audit_records \
-             (id, cell_id, transition_id, trace_id, event_type, payload_json, prev_record_digest, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+             (id, cell_id, transition_id, trace_id, event_type, payload_json, prev_record_digest, receipt_digest, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             rusqlite::params![
                 &audit_id_str,
                 &cell_id_str,
@@ -160,6 +195,7 @@ impl crate::AuditLog for SqliteAuditLog {
                 event_type,
                 &payload_json,
                 &prev_digest,
+                &receipt_digest,
                 &created_at,
             ],
         )
@@ -202,17 +238,19 @@ impl crate::AuditLog for SqliteAuditLog {
 
         let mut stmt = conn
             .prepare(
-                "SELECT id, cell_id, transition_id, trace_id, event_type, prev_record_digest, created_at \
-                 FROM audit_records WHERE trace_id = ? ORDER BY created_at ASC",
+                "SELECT id, cell_id, transition_id, trace_id, event_type, prev_record_digest, receipt_digest, created_at \
+                 FROM audit_records WHERE trace_id = ? ORDER BY created_at ASC, rowid ASC",
             )
             .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
+        #[allow(clippy::type_complexity)]
         let rows: Vec<(
             String,
             String,
             String,
             String,
             String,
+            Option<String>,
             Option<String>,
             String,
         )> = stmt
@@ -224,7 +262,8 @@ impl crate::AuditLog for SqliteAuditLog {
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, Option<String>>(5)?,
-                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, String>(7)?,
                 ))
             })
             .map_err(|e| AzulejosError::Storage(e.to_string()))?
@@ -232,7 +271,17 @@ impl crate::AuditLog for SqliteAuditLog {
             .map_err(|e| AzulejosError::Storage(e.to_string()))?;
 
         let mut records = Vec::with_capacity(rows.len());
-        for (id_str, cell_id_str, tid_str, trid_str, event_type, prd_str, created_at_str) in rows {
+        for (
+            id_str,
+            cell_id_str,
+            tid_str,
+            trid_str,
+            event_type,
+            prd_str,
+            rcd_str,
+            created_at_str,
+        ) in rows
+        {
             records.push(AuditRecord {
                 id: parse_audit_id(&id_str)?,
                 cell_id: parse_cell_id(&cell_id_str)?,
@@ -241,6 +290,7 @@ impl crate::AuditLog for SqliteAuditLog {
                 event_type,
                 created_at: parse_timestamp(&created_at_str)?,
                 prev_record_digest: prd_str.map(ContentDigest),
+                receipt_digest: rcd_str.map(ContentDigest),
             });
         }
 
@@ -338,9 +388,19 @@ impl crate::AuditLog for SqliteAuditLog {
             .lock()
             .map_err(|_| AzulejosError::Storage("audit mutex poisoned".to_string()))?;
 
-        let row: (String, String, String, String, String, Option<String>, String) = conn
+        #[allow(clippy::type_complexity)]
+        let row: (
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = conn
             .query_row(
-                "SELECT id, cell_id, transition_id, trace_id, event_type, prev_record_digest, created_at \
+                "SELECT id, cell_id, transition_id, trace_id, event_type, prev_record_digest, receipt_digest, created_at \
                  FROM audit_records WHERE transition_id = ?",
                 [&transition_id_str],
                 |row| {
@@ -351,7 +411,8 @@ impl crate::AuditLog for SqliteAuditLog {
                         row.get::<_, String>(3)?,
                         row.get::<_, String>(4)?,
                         row.get::<_, Option<String>>(5)?,
-                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
                     ))
                 },
             )
@@ -363,7 +424,7 @@ impl crate::AuditLog for SqliteAuditLog {
                 other => AzulejosError::Storage(other.to_string()),
             })?;
 
-        let (id_str, cid_str, tid_str, trid_str, event_type, prd_str, ts_str) = row;
+        let (id_str, cid_str, tid_str, trid_str, event_type, prd_str, rcd_str, ts_str) = row;
 
         Ok(AuditRecord {
             id: parse_audit_id(&id_str)?,
@@ -373,6 +434,7 @@ impl crate::AuditLog for SqliteAuditLog {
             event_type,
             created_at: parse_timestamp(&ts_str)?,
             prev_record_digest: prd_str.map(ContentDigest),
+            receipt_digest: rcd_str.map(ContentDigest),
         })
     }
 }

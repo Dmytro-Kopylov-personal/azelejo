@@ -74,6 +74,31 @@ pub(crate) async fn run_tick_inner(
     state: &Arc<AppState>,
     record_audit: bool,
 ) -> Result<TickResponse, ApiError> {
+    // Resolve canonical execution order BEFORE incrementing epoch so a cycle
+    // (409 Conflict) never leaks an epoch number.
+    let ordered_cell_ids = state
+        .graph
+        .topological_order()
+        .await
+        .map_err(ApiError::from)?;
+
+    // If the graph has no nodes (e.g., fresh instance), list all registered cells
+    // in canonical CellId order as a fallback.
+    let cell_ids = if ordered_cell_ids.is_empty() {
+        let mut ids: Vec<_> = state
+            .cell_registry
+            .list()
+            .await
+            .map_err(ApiError::from)?
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        ids.sort_by_key(|id| id.0);
+        ids
+    } else {
+        ordered_cell_ids
+    };
+
     // Atomically increment epoch — this is the epoch we are now executing.
     let epoch = state.epoch.fetch_add(1, Ordering::SeqCst) + 1;
 
@@ -82,32 +107,10 @@ pub(crate) async fn run_tick_inner(
     // Collect dropped messages during this tick for the history record.
     let mut dropped_this_tick: Vec<azulejos_core::simulation::DroppedMessage> = Vec::new();
 
-    // Get all cells in topological order.
-    let ordered_cell_ids = state
-        .graph
-        .topological_order()
-        .await
-        .map_err(ApiError::from)?;
-
-    // If the graph has no nodes (e.g., fresh instance), list all registered cells
-    // in arbitrary order as a fallback.
-    let cell_ids = if ordered_cell_ids.is_empty() {
-        state
-            .cell_registry
-            .list()
-            .await
-            .map_err(ApiError::from)?
-            .into_iter()
-            .map(|c| c.id)
-            .collect()
-    } else {
-        ordered_cell_ids
-    };
-
     let mut results = Vec::with_capacity(cell_ids.len());
     let tick_payload = TickPayload { epoch };
 
-    // Apply MailboxFlood scenarios: inject synthetic messages into target mailboxes.
+    // Apply MailboxFlood scenarios: inject synthetic messages bounded by recipient capacity.
     const MAX_MAILBOX_FLOOD: u32 = 10_000;
     for scen in &active_scenarios {
         if let azulejos_core::simulation::FailureScenario::MailboxFlood {
@@ -116,21 +119,36 @@ pub(crate) async fn run_tick_inner(
             count,
         } = &scen.scenario
         {
-            let bounded_count = (*count).min(MAX_MAILBOX_FLOOD);
-            for _ in 0..bounded_count {
-                let synthetic = azulejos_core::message::Message {
-                    id: azulejos_core::ids::MessageId(uuid::Uuid::new_v4()),
-                    channel_id: channel_id.clone(),
-                    from: cell_id.clone(),
-                    to: cell_id.clone(),
-                    payload: vec![],
-                    headers: std::collections::BTreeMap::new(),
-                    trace_id: TraceId(uuid::Uuid::new_v4()),
-                    parent_transition_id: None,
-                    timestamp: chrono::Utc::now(),
-                };
-                // Best-effort: ignore delivery errors (mailbox may already be full).
-                let _ = state.messaging.publish(synthetic).await;
+            if let Ok(target) = state.cell_registry.get(cell_id).await {
+                if target.role != NodeRole::Sensor && target.status != CellStatus::Terminated {
+                    let bounded_count = (*count).min(MAX_MAILBOX_FLOOD);
+                    for _ in 0..bounded_count {
+                        let synthetic = azulejos_core::message::Message {
+                            id: azulejos_core::ids::MessageId(uuid::Uuid::new_v4()),
+                            channel_id: channel_id.clone(),
+                            from: cell_id.clone(),
+                            to: cell_id.clone(),
+                            payload: vec![],
+                            headers: std::collections::BTreeMap::new(),
+                            trace_id: TraceId(uuid::Uuid::new_v4()),
+                            parent_transition_id: None,
+                            timestamp: chrono::Utc::now(),
+                        };
+                        let outcome = state
+                            .messaging
+                            .publish_bounded(synthetic, target.policy.mailbox_capacity)
+                            .await;
+                        if matches!(
+                            outcome,
+                            Ok(MessageOutcome {
+                                status: MessageDeliveryStatus::Dropped(DropReason::MailboxFull),
+                                ..
+                            })
+                        ) {
+                            break;
+                        }
+                    }
+                }
             }
             state.scenario_store.remove_mailbox_floods(cell_id);
         }
@@ -205,10 +223,8 @@ pub(crate) async fn run_tick_inner(
         });
         if let Some(fault) = fault_scenario {
             state.scenario_store.decrement_cell_fault(fault.id);
-            let _ = state
-                .cell_registry
-                .update_status(&cell_id, CellStatus::Idle)
-                .await;
+            let _ = state.cell_registry.release_running(&cell_id).await;
+            suspend_lifecycle_coupled_dependents(state, &cell_id).await;
             results.push(CellTickResult {
                 cell_id: cell_id.0.to_string(),
                 transition_id: None,
@@ -222,10 +238,7 @@ pub(crate) async fn run_tick_inner(
         let cell = match state.cell_registry.get(&cell_id).await {
             Ok(c) => c,
             Err(e) => {
-                let _ = state
-                    .cell_registry
-                    .update_status(&cell_id, CellStatus::Idle)
-                    .await;
+                let _ = state.cell_registry.release_running(&cell_id).await;
                 return Err(ApiError::from(e));
             }
         };
@@ -233,10 +246,7 @@ pub(crate) async fn run_tick_inner(
         let current_state = match state.state_store.load(&cell_id).await {
             Ok(s) => s,
             Err(e) => {
-                let _ = state
-                    .cell_registry
-                    .update_status(&cell_id, CellStatus::Idle)
-                    .await;
+                let _ = state.cell_registry.release_running(&cell_id).await;
                 return Err(ApiError::from(e));
             }
         };
@@ -245,10 +255,7 @@ pub(crate) async fn run_tick_inner(
         let wasm_bytes = match state.module_store.load(&cell.module_id).await {
             Ok(b) => b,
             Err(e) => {
-                let _ = state
-                    .cell_registry
-                    .update_status(&cell_id, CellStatus::Idle)
-                    .await;
+                let _ = state.cell_registry.release_running(&cell_id).await;
                 return Err(ApiError::from(e));
             }
         };
@@ -308,10 +315,8 @@ pub(crate) async fn run_tick_inner(
         let mut result = match exec_result {
             Ok(r) => r,
             Err(e) => {
-                let _ = state
-                    .cell_registry
-                    .update_status(&cell_id, CellStatus::Idle)
-                    .await;
+                let _ = state.cell_registry.release_running(&cell_id).await;
+                suspend_lifecycle_coupled_dependents(state, &cell_id).await;
                 tracing::error!(cell_id = %cell_id, epoch = epoch, error = %e, "tick execution error");
                 results.push(CellTickResult {
                     cell_id: cell_id.0.to_string(),
@@ -352,10 +357,7 @@ pub(crate) async fn run_tick_inner(
                 )
                 .await
             {
-                let _ = state
-                    .cell_registry
-                    .update_status(&cell_id, CellStatus::Idle)
-                    .await;
+                let _ = state.cell_registry.release_running(&cell_id).await;
                 tracing::warn!(cell_id = %cell_id, epoch = epoch, error = %e, "tick state commit failed");
                 results.push(CellTickResult {
                     cell_id: cell_id.0.to_string(),
@@ -366,18 +368,27 @@ pub(crate) async fn run_tick_inner(
                 continue;
             }
 
-            let new_data = result
-                .state_patch
-                .apply_to_data(&state_before_data)
-                .map_err(|e| ApiError::internal(format!("tick post-patch digest error: {e}")))?;
-            result.state_after_digest = ContentDigest::of_json(&new_data)
-                .map_err(|e| ApiError::internal(format!("tick post-patch digest error: {e}")))?;
+            let new_data = match result.state_patch.apply_to_data(&state_before_data) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = state.cell_registry.release_running(&cell_id).await;
+                    return Err(ApiError::internal(format!(
+                        "tick post-patch digest error: {e}"
+                    )));
+                }
+            };
+            result.state_after_digest = match ContentDigest::of_json(&new_data) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = state.cell_registry.release_running(&cell_id).await;
+                    return Err(ApiError::internal(format!(
+                        "tick post-patch digest error: {e}"
+                    )));
+                }
+            };
         }
 
-        let _ = state
-            .cell_registry
-            .update_status(&cell_id, CellStatus::Idle)
-            .await;
+        let _ = state.cell_registry.release_running(&cell_id).await;
 
         // Phase 3: route messages emitted by this cell.
         // For each emitted message, validate against the graph and enforce role constraints,
@@ -401,12 +412,11 @@ pub(crate) async fn run_tick_inner(
                 continue;
             }
 
-            // Phase 4: Sensor cells must not receive messages.
-            let to_role = state
-                .cell_registry
-                .get(&msg.to)
-                .await
-                .map(|c| c.role)
+            // Fetch recipient metadata once for role, status, capacity, and policy checks.
+            let to_cell = state.cell_registry.get(&msg.to).await.ok();
+            let to_role = to_cell
+                .as_ref()
+                .map(|c| c.role.clone())
                 .unwrap_or(NodeRole::Worker);
             if to_role == NodeRole::Sensor {
                 tracing::warn!(
@@ -419,6 +429,18 @@ pub(crate) async fn run_tick_inner(
                     to: msg.to.clone(),
                     channel_id: msg.channel_id.clone(),
                     status: MessageDeliveryStatus::Dropped(DropReason::RouteRejected),
+                });
+                continue;
+            }
+            if to_cell
+                .as_ref()
+                .is_some_and(|c| c.status == CellStatus::Terminated)
+            {
+                message_outcomes.push(MessageOutcome {
+                    message_id: msg.id.clone(),
+                    to: msg.to.clone(),
+                    channel_id: msg.channel_id.clone(),
+                    status: MessageDeliveryStatus::Dropped(DropReason::CellTerminated),
                 });
                 continue;
             }
@@ -445,36 +467,16 @@ pub(crate) async fn run_tick_inner(
                 continue;
             }
 
-            // Phase 5: check recipient mailbox capacity before enqueuing.
-            let to_cell_res = state.cell_registry.get(&msg.to).await;
-            if let Ok(to_cell) = to_cell_res {
-                let current_len = state.messaging.mailbox_len(&msg.to).await.unwrap_or(0);
-                if current_len >= to_cell.policy.mailbox_capacity {
-                    tracing::warn!(
-                        to = %msg.to,
-                        capacity = to_cell.policy.mailbox_capacity,
-                        "recipient mailbox full — message dropped"
-                    );
-                    message_outcomes.push(MessageOutcome {
-                        message_id: msg.id.clone(),
-                        to: msg.to.clone(),
-                        channel_id: msg.channel_id.clone(),
-                        status: MessageDeliveryStatus::Dropped(DropReason::MailboxFull),
-                    });
-                    continue;
-                }
-            }
-
-            // Phase 6: enforce channel permissions via policy engine.
+            // Enforce channel permissions via policy engine.
             let send_ok = state
                 .policy_engine
                 .check_channel_send(&cell.policy, &msg.channel_id)
                 .await
                 .unwrap_or(false);
-            let recv_ok = if let Ok(ref to_cell) = state.cell_registry.get(&msg.to).await {
+            let recv_ok = if let Some(ref tc) = to_cell {
                 state
                     .policy_engine
-                    .check_channel_receive(&to_cell.policy, &msg.channel_id)
+                    .check_channel_receive(&tc.policy, &msg.channel_id)
                     .await
                     .unwrap_or(false)
             } else {
@@ -539,7 +541,7 @@ pub(crate) async fn run_tick_inner(
                 } = &s.scenario
                 {
                     let cell_matches = cid.as_ref().is_none_or(|c| c == &msg.from);
-                    let chan_matches = ch.as_ref().is_none_or(|c| c == &msg.channel_id);
+                    let chan_matches = ch.as_ref().is_none_or(|c| ch_eq(c, &msg.channel_id));
                     cell_matches && chan_matches
                 } else {
                     false
@@ -561,8 +563,24 @@ pub(crate) async fn run_tick_inner(
                 continue;
             }
 
-            match state.messaging.publish(msg.clone()).await {
-                Ok(outcome) => message_outcomes.push(outcome),
+            let capacity = to_cell
+                .as_ref()
+                .map(|c| c.policy.mailbox_capacity)
+                .unwrap_or(0);
+            match state.messaging.publish_bounded(msg.clone(), capacity).await {
+                Ok(outcome) => {
+                    if matches!(
+                        outcome.status,
+                        MessageDeliveryStatus::Dropped(DropReason::MailboxFull)
+                    ) {
+                        tracing::warn!(
+                            to = %msg.to,
+                            capacity,
+                            "recipient mailbox full — message dropped"
+                        );
+                    }
+                    message_outcomes.push(outcome);
+                }
                 Err(e) => {
                     tracing::error!(
                         from = %cell_id,
@@ -580,32 +598,13 @@ pub(crate) async fn run_tick_inner(
             }
         }
 
-        // Phase 6 (DependsOn): if the cell is now Terminated or Failed, suspend
-        // all cells with lifecycle-coupled DependsOn edges that list this cell as dependency.
+        // Phase 6 (DependsOn): if the cell failed, suspend all non-terminated cells
+        // with lifecycle-coupled DependsOn edges that list this cell as dependency.
         if matches!(result.status, TransitionStatus::Failed { .. }) {
-            if let Ok(neighbors) = state.graph.get_neighbors(&cell_id).await {
-                for edge in neighbors {
-                    if edge.from == cell_id {
-                        if let EdgeKind::DependsOn {
-                            lifecycle_coupled: true,
-                        } = edge.kind
-                        {
-                            let _ = state
-                                .cell_registry
-                                .update_status(&edge.to, CellStatus::Suspended)
-                                .await;
-                            tracing::info!(
-                                dependency = %cell_id,
-                                dependent = %edge.to,
-                                "DependsOn lifecycle_coupled: suspended dependent cell"
-                            );
-                        }
-                    }
-                }
-            }
+            suspend_lifecycle_coupled_dependents(state, &cell_id).await;
         }
 
-        let output_digest = ContentDigest::of_json(&result.emitted)
+        let output_digest = azulejos_core::receipt::canonical_emitted_digest(&result.emitted)
             .map_err(|e| ApiError::internal(format!("output digest error: {e}")))?;
 
         let input_digest = ContentDigest::of_json(&tick_payload)
@@ -680,4 +679,41 @@ pub async fn get_tick_history(
         .min(500);
     let history = state.tick_history.lock().await;
     Ok(Json(history.latest(limit)))
+}
+
+#[inline]
+fn ch_eq(a: &ChannelId, b: &ChannelId) -> bool {
+    a == b
+}
+
+/// Suspend all non-terminated dependent cells connected by an active
+/// `DependsOn { lifecycle_coupled: true }` edge from `cell_id`.
+async fn suspend_lifecycle_coupled_dependents(
+    state: &Arc<AppState>,
+    cell_id: &azulejos_core::ids::CellId,
+) {
+    if let Ok(neighbors) = state.graph.get_neighbors(cell_id).await {
+        for edge in neighbors {
+            if edge.from == *cell_id {
+                if let EdgeKind::DependsOn {
+                    lifecycle_coupled: true,
+                } = edge.kind
+                {
+                    if let Ok(target) = state.cell_registry.get(&edge.to).await {
+                        if target.status != CellStatus::Terminated {
+                            let _ = state
+                                .cell_registry
+                                .update_status(&edge.to, CellStatus::Suspended)
+                                .await;
+                            tracing::info!(
+                                dependency = %cell_id,
+                                dependent = %edge.to,
+                                "DependsOn lifecycle_coupled: suspended dependent cell"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

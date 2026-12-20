@@ -270,6 +270,13 @@ fn parse_docs_topic(topic: &str) -> Result<DocsTopic, String> {
 
 impl AzulejosMcp {
     async fn sandbox_create(&self, SandboxCreateArgs { label }: SandboxCreateArgs) -> String {
+        const MAX_SANDBOXES: usize = 64;
+        if self.sandboxes.read().await.len() >= MAX_SANDBOXES {
+            return Self::pack_err(format!(
+                "maximum active sandbox limit ({MAX_SANDBOXES}) reached"
+            ));
+        }
+
         let id = uuid::Uuid::new_v4().to_string();
         let created_at = Utc::now().to_rfc3339();
 
@@ -293,6 +300,9 @@ impl AzulejosMcp {
                         }
                         Err(e) => {
                             drop(lock_file);
+                            if let Ok(lock_p) = sandbox_lock_path(&path) {
+                                let _ = std::fs::remove_file(lock_p);
+                            }
                             Err(format!("failed to create file sandbox: {e}"))
                         }
                     }
@@ -332,9 +342,15 @@ impl AzulejosMcp {
         let removed = removed_entry.is_some();
         let mut file_deleted = false;
         if let Some(entry) = removed_entry {
-            let db_path = entry.db_path.clone();
-            // Drop router/SQLite connection and release flock before unlinking files.
-            drop(entry);
+            let SandboxEntry {
+                router,
+                db_path,
+                lock_file,
+                ..
+            } = entry;
+            // Drop router/SQLite connection while still holding the exclusive flock,
+            // unlink DB/WAL/SHM/meta files, and only then release & remove the lock file.
+            drop(router);
             if let Some(ref path) = db_path {
                 file_deleted = std::fs::remove_file(path).is_ok();
                 let mut wal_os = path.as_os_str().to_os_string();
@@ -345,6 +361,7 @@ impl AzulejosMcp {
                 let _ = std::fs::remove_file(PathBuf::from(shm_os));
                 let meta_p = sandbox_meta_path(path);
                 let _ = std::fs::remove_file(meta_p);
+                drop(lock_file);
                 if let Ok(lock_p) = sandbox_lock_path(path) {
                     let _ = std::fs::remove_file(lock_p);
                 }
@@ -541,10 +558,18 @@ impl AzulejosMcp {
         let Ok(router) = self.get_router(&session_id).await else {
             return Self::pack_err("unknown session_id");
         };
+        const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
         let json = if let Some(b64) = payload_base64.filter(|s| !s.trim().is_empty()) {
-            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+            let trimmed = b64.trim();
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(trimmed) else {
                 return Self::pack_err("invalid base64 payload");
             };
+            if bytes.len() > MAX_PAYLOAD_BYTES {
+                return Self::pack_err(format!(
+                    "payload too large: {} bytes (max {MAX_PAYLOAD_BYTES})",
+                    bytes.len()
+                ));
+            }
             let b64_out = base64::engine::general_purpose::STANDARD.encode(bytes);
             serde_json::json!({ "payload": b64_out })
         } else {

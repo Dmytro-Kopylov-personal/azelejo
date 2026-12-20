@@ -59,36 +59,37 @@ impl crate::StateStore for InMemoryStateStore {
     ) -> Result<u64> {
         let mut map = self.states.write().await;
 
-        let state = map.entry(cell_id.clone()).or_insert_with(|| CellState {
-            cell_id: cell_id.clone(),
-            revision: 0,
-            data: BTreeMap::new(),
-            digest: ContentDigest::of(b"{}"),
-            updated_at: Utc::now(),
-            updated_by: TransitionId::new(),
-        });
+        let (current_rev, current_data) = match map.get(cell_id) {
+            Some(state) => (state.revision, state.data.clone()),
+            None => (0, BTreeMap::new()),
+        };
 
-        if state.revision != expected_revision {
+        if current_rev != expected_revision {
             return Err(AzulejosError::RevisionConflict {
                 expected: expected_revision,
-                actual: state.revision,
+                actual: current_rev,
             });
         }
 
-        let new_data = patch.apply_to_data(&state.data)?;
-        let new_revision = state
-            .revision
+        let new_data = patch.apply_to_data(&current_data)?;
+        let new_revision = current_rev
             .checked_add(1)
             .ok_or_else(|| AzulejosError::Internal("state revision overflow".into()))?;
         let new_digest = ContentDigest::of_json(&new_data).map_err(AzulejosError::Serialization)?;
 
-        state.data = new_data;
-        state.revision = new_revision;
-        state.digest = new_digest;
-        state.updated_at = Utc::now();
-        state.updated_by = transition_id;
+        map.insert(
+            cell_id.clone(),
+            CellState {
+                cell_id: cell_id.clone(),
+                revision: new_revision,
+                data: new_data,
+                digest: new_digest,
+                updated_at: Utc::now(),
+                updated_by: transition_id,
+            },
+        );
 
-        Ok(state.revision)
+        Ok(new_revision)
     }
 
     async fn history(&self, _cell_id: &CellId) -> Result<Vec<StateRevision>> {
@@ -97,7 +98,9 @@ impl crate::StateStore for InMemoryStateStore {
     }
 
     async fn dump_all(&self) -> Result<Vec<CellState>> {
-        Ok(self.states.read().await.values().cloned().collect())
+        let mut states: Vec<CellState> = self.states.read().await.values().cloned().collect();
+        states.sort_by_key(|s| s.cell_id.0);
+        Ok(states)
     }
 
     async fn restore_all(&self, states: Vec<CellState>) -> Result<()> {

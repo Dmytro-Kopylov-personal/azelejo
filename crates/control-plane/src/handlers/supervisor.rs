@@ -61,38 +61,50 @@ pub async fn supervisor_action(
             Json(json!({ "error": "cell is not a Supervisor" })),
         ));
     }
+    if matches!(
+        supervisor.status,
+        CellStatus::Terminated | CellStatus::Suspended
+    ) {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "supervisor cell is not active (Terminated or Suspended)" })),
+        ));
+    }
 
-    // Find the Supervisory edge from supervisor → target.
+    // Collect all active Supervisory edges from supervisor → target and OR-merge permissions.
     let neighbors = state
         .graph
         .get_neighbors(&supervisor_id)
         .await
         .map_err(ApiError::from)?;
 
-    let supervisory_edge = neighbors.into_iter().find(|e| {
-        e.from == supervisor_id
-            && e.to == target_id
-            && e.active
-            && matches!(e.kind, EdgeKind::Supervisory { .. })
-    });
+    let mut found_edge = false;
+    let mut can_inspect = false;
+    let mut can_restart = false;
+    let mut can_terminate = false;
 
-    let edge = supervisory_edge.ok_or_else(|| {
-        ApiError::not_found(format!(
+    for e in neighbors {
+        if e.from == supervisor_id && e.to == target_id && e.active {
+            if let EdgeKind::Supervisory {
+                can_inspect: ci,
+                can_restart: cr,
+                can_terminate: ct,
+            } = e.kind
+            {
+                found_edge = true;
+                can_inspect |= ci;
+                can_restart |= cr;
+                can_terminate |= ct;
+            }
+        }
+    }
+
+    if !found_edge {
+        return Err(ApiError::not_found(format!(
             "no active Supervisory edge from {} to {}",
             supervisor_id_str, req.target
-        ))
-    })?;
-
-    let (can_inspect, can_restart, can_terminate) = if let EdgeKind::Supervisory {
-        can_inspect,
-        can_restart,
-        can_terminate,
-    } = edge.kind
-    {
-        (can_inspect, can_restart, can_terminate)
-    } else {
-        unreachable!("edge kind already verified above")
-    };
+        )));
+    }
 
     match req.action.as_str() {
         "inspect" => {

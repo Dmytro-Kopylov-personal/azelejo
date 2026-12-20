@@ -26,6 +26,9 @@ pub enum AzulejosError {
     #[error("cell is not idle (current status: {0})")]
     CellNotIdle(String),
 
+    #[error("invalid lifecycle transition: {0}")]
+    InvalidLifecycleTransition(String),
+
     #[error("state revision conflict: expected {expected}, found {actual}")]
     RevisionConflict { expected: u64, actual: u64 },
 

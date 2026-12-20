@@ -197,13 +197,15 @@ async fn run_branch(
         .await
         .map_err(|_| ApiError::conflict("graph contains a cycle"))?;
     let cell_order: Vec<CellId> = if ordered.is_empty() {
-        branch_cell_registry
+        let mut ids: Vec<_> = branch_cell_registry
             .list()
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?
             .into_iter()
             .map(|c| c.id)
-            .collect()
+            .collect();
+        ids.sort_by_key(|id| id.0);
+        ids
     } else {
         ordered
     };
@@ -212,6 +214,7 @@ async fn run_branch(
     let branch_state_store: Arc<dyn state_store::StateStore> = branch_state_store;
     let branch_cell_registry: Arc<dyn state_store::CellRegistry> = branch_cell_registry;
     let branch_messaging: Arc<dyn messaging::MessagingLayer> = branch_messaging;
+    let branch_graph: Arc<dyn graph::GraphStore> = Arc::new(branch_graph);
 
     // Epoch counter starts at snapshot epoch; each tick increments it.
     let branch_epoch = Arc::new(AtomicU64::new(snapshot.epoch));
@@ -224,6 +227,7 @@ async fn run_branch(
             Arc::clone(&branch_state_store),
             Arc::clone(&branch_cell_registry),
             Arc::clone(&branch_messaging),
+            Arc::clone(&branch_graph),
             &cell_order,
             Arc::clone(&branch_epoch),
             &mut scenarios,
@@ -235,17 +239,65 @@ async fn run_branch(
     Ok(records)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_one_branch_tick(
     state: Arc<AppState>,
     state_store: Arc<dyn state_store::StateStore>,
     cell_registry: Arc<dyn state_store::CellRegistry>,
     messaging: Arc<dyn messaging::MessagingLayer>,
+    branch_graph: Arc<dyn graph::GraphStore>,
     cell_order: &[CellId],
     epoch_counter: Arc<AtomicU64>,
     scenarios: &mut Vec<FailureScenario>,
 ) -> Result<TickEpochRecord, ApiError> {
     let epoch = epoch_counter.fetch_add(1, Ordering::SeqCst) + 1;
     let active_scenarios = scenarios.clone();
+
+    // Apply one-shot MailboxFlood scenarios inside the isolated branch.
+    const MAX_MAILBOX_FLOOD: u32 = 10_000;
+    for scen in &active_scenarios {
+        if let FailureScenario::MailboxFlood {
+            cell_id,
+            channel_id,
+            count,
+        } = scen
+        {
+            if let Ok(target) = cell_registry.get(cell_id).await {
+                if target.role != azulejos_core::graph::NodeRole::Sensor
+                    && target.status != CellStatus::Terminated
+                {
+                    let bounded_count = (*count).min(MAX_MAILBOX_FLOOD);
+                    for _ in 0..bounded_count {
+                        let synthetic = azulejos_core::message::Message {
+                            id: azulejos_core::ids::MessageId(Uuid::new_v4()),
+                            channel_id: channel_id.clone(),
+                            from: cell_id.clone(),
+                            to: cell_id.clone(),
+                            payload: vec![],
+                            headers: std::collections::BTreeMap::new(),
+                            trace_id: TraceId(Uuid::new_v4()),
+                            parent_transition_id: None,
+                            timestamp: Utc::now(),
+                        };
+                        let outcome = messaging
+                            .publish_bounded(synthetic, target.policy.mailbox_capacity)
+                            .await;
+                        if matches!(
+                            outcome,
+                            Ok(azulejos_core::message::MessageOutcome {
+                                status: azulejos_core::message::MessageDeliveryStatus::Dropped(
+                                    DropReason::MailboxFull
+                                ),
+                                ..
+                            })
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut cell_results = Vec::new();
     let mut dropped_messages: Vec<DroppedMessage> = Vec::new();
@@ -330,11 +382,12 @@ async fn run_one_branch_tick(
         let cell_state = match state_store.load(cell_id).await {
             Ok(s) => s,
             Err(e) => {
-                let _ = cell_registry.update_status(cell_id, CellStatus::Idle).await;
+                let _ = cell_registry.release_running(cell_id).await;
                 return Err(ApiError::from(e));
             }
         };
         let expected_revision = cell_state.revision;
+        let state_before_data = cell_state.data.clone();
 
         // Drain mailbox.
         let messages = messaging.consume_all(cell_id).await.unwrap_or_default();
@@ -385,26 +438,139 @@ async fn run_one_branch_tick(
 
         let exec_result = state.runtime.execute(input, &wasm_bytes).await;
 
-        let failed = match &exec_result {
+        let mut failed = match &exec_result {
             Err(_) => true,
             Ok(r) => r.status != TransitionStatus::Ok,
         };
 
-        if let Ok(result) = exec_result {
-            // Commit state on success.
+        if let Ok(mut result) = exec_result {
+            // Enforce state permissions, per-key permissions, and StateWriteGuard.
             if result.status == TransitionStatus::Ok {
-                let _ = state_store
+                if let Some(reason) = crate::handlers::check_state_write_policy(
+                    &cell.policy,
+                    &state_before_data,
+                    &result.state_patch,
+                ) {
+                    result.state_patch = azulejos_core::state::StatePatch::empty();
+                    result.status = TransitionStatus::Failed { reason };
+                    failed = true;
+                }
+            }
+
+            // Commit state on success.
+            if result.status == TransitionStatus::Ok
+                && state_store
                     .commit(
                         cell_id,
                         result.state_patch,
                         expected_revision,
                         result.transition_id,
                     )
-                    .await;
+                    .await
+                    .is_err()
+            {
+                failed = true;
             }
 
-            // Route outgoing messages, applying MessageDrop scenario.
+            // Route outgoing messages with role, graph, policy, capacity, and scenario checks.
+            let mut messages_this_tick: HashMap<azulejos_core::ids::ChannelId, u32> =
+                HashMap::new();
             for msg in &result.emitted {
+                if cell.role == azulejos_core::graph::NodeRole::Actuator {
+                    dropped_messages.push(DroppedMessage {
+                        cell_id: msg.from.clone(),
+                        channel_id: msg.channel_id.clone(),
+                        reason: DropReason::PolicyDenied,
+                    });
+                    continue;
+                }
+
+                let to_cell = cell_registry.get(&msg.to).await.ok();
+                if to_cell
+                    .as_ref()
+                    .is_some_and(|c| c.role == azulejos_core::graph::NodeRole::Sensor)
+                {
+                    dropped_messages.push(DroppedMessage {
+                        cell_id: msg.from.clone(),
+                        channel_id: msg.channel_id.clone(),
+                        reason: DropReason::RouteRejected,
+                    });
+                    continue;
+                }
+                if to_cell
+                    .as_ref()
+                    .is_some_and(|c| c.status == CellStatus::Terminated)
+                {
+                    dropped_messages.push(DroppedMessage {
+                        cell_id: msg.from.clone(),
+                        channel_id: msg.channel_id.clone(),
+                        reason: DropReason::CellTerminated,
+                    });
+                    continue;
+                }
+
+                let permitted = branch_graph
+                    .validate_message_route(cell_id, &msg.to, &msg.channel_id)
+                    .await
+                    .unwrap_or(false);
+                if !permitted {
+                    dropped_messages.push(DroppedMessage {
+                        cell_id: msg.from.clone(),
+                        channel_id: msg.channel_id.clone(),
+                        reason: DropReason::RouteRejected,
+                    });
+                    continue;
+                }
+
+                let send_ok = state
+                    .policy_engine
+                    .check_channel_send(&cell.policy, &msg.channel_id)
+                    .await
+                    .unwrap_or(false);
+                let recv_ok = if let Some(ref tc) = to_cell {
+                    state
+                        .policy_engine
+                        .check_channel_receive(&tc.policy, &msg.channel_id)
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if !send_ok || !recv_ok {
+                    dropped_messages.push(DroppedMessage {
+                        cell_id: msg.from.clone(),
+                        channel_id: msg.channel_id.clone(),
+                        reason: DropReason::PolicyDenied,
+                    });
+                    continue;
+                }
+
+                let policy_context = policy::PolicyEvalContext {
+                    current_state: &state_before_data,
+                    messages_sent_this_tick: &messages_this_tick,
+                };
+                let violations = state
+                    .policy_engine
+                    .check_rules(&cell.policy, &policy_context);
+                let rate_limited = violations.iter().any(|v| {
+                    matches!(
+                        &v.rule,
+                        azulejos_core::policy::PolicyRule::ChannelRateLimit { channel, .. }
+                            if channel == &msg.channel_id
+                    )
+                });
+                if rate_limited {
+                    dropped_messages.push(DroppedMessage {
+                        cell_id: msg.from.clone(),
+                        channel_id: msg.channel_id.clone(),
+                        reason: DropReason::PolicyDenied,
+                    });
+                    continue;
+                }
+                *messages_this_tick
+                    .entry(msg.channel_id.clone())
+                    .or_insert(0) += 1;
+
                 let should_drop = scenarios.iter().any(|s| {
                     if let FailureScenario::MessageDrop {
                         cell_id: opt_cid,
@@ -426,12 +592,26 @@ async fn run_one_branch_tick(
                         reason: DropReason::PolicyDenied,
                     });
                 } else {
-                    let _ = messaging.publish(msg.clone()).await;
+                    let capacity = to_cell
+                        .as_ref()
+                        .map(|c| c.policy.mailbox_capacity)
+                        .unwrap_or(0);
+                    if let Ok(outcome) = messaging.publish_bounded(msg.clone(), capacity).await {
+                        if let azulejos_core::message::MessageDeliveryStatus::Dropped(reason) =
+                            outcome.status
+                        {
+                            dropped_messages.push(DroppedMessage {
+                                cell_id: msg.from.clone(),
+                                channel_id: msg.channel_id.clone(),
+                                reason,
+                            });
+                        }
+                    }
                 }
             }
         }
 
-        let _ = cell_registry.update_status(cell_id, CellStatus::Idle).await;
+        let _ = cell_registry.release_running(cell_id).await;
 
         cell_results.push(CellEpochResult {
             cell_id: cell_id.0.to_string(),

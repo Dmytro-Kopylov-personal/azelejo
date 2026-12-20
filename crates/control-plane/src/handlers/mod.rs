@@ -73,6 +73,7 @@ impl From<azulejos_core::error::AzulejosError> for ApiError {
             AzulejosError::ReceiptNotFound(_) => Self::not_found(e.to_string()),
             AzulejosError::SnapshotNotFound(_) => Self::not_found(e.to_string()),
             AzulejosError::CellNotIdle(_) => Self::conflict(e.to_string()),
+            AzulejosError::InvalidLifecycleTransition(_) => Self::conflict(e.to_string()),
             AzulejosError::RevisionConflict { .. } => Self::conflict(e.to_string()),
             AzulejosError::GraphCycle(_) => Self::conflict(e.to_string()),
             AzulejosError::DeterminismContract(_) => Self::bad_request(e.to_string()),
@@ -81,60 +82,14 @@ impl From<azulejos_core::error::AzulejosError> for ApiError {
     }
 }
 
-/// Enforce `state_permissions`, per-key `state_key_permissions`, and
+/// Enforce `state_permissions`, per-key `state_key_permissions`, and post-patch
 /// `PolicyRule::StateWriteGuard` against a proposed `StatePatch`.
 ///
-/// Returns `Some(reason)` if any operation in the patch is forbidden by the policy.
+/// Returns `Some(reason)` if any operation in the patch is forbidden or invalid.
 pub(crate) fn check_state_write_policy(
     policy: &azulejos_core::policy::Policy,
     current_state: &std::collections::BTreeMap<String, azulejos_core::state::StateValue>,
     patch: &azulejos_core::state::StatePatch,
 ) -> Option<String> {
-    use azulejos_core::policy::{PolicyRule, StatePermissions};
-    use azulejos_core::state::{PatchOp, StateValue};
-
-    let effective_permission = |key: &str| -> &StatePermissions {
-        policy
-            .state_key_permissions
-            .iter()
-            .find(|p| p.key == key)
-            .map(|p| &p.permission)
-            .unwrap_or(&policy.state_permissions)
-    };
-
-    for op in &patch.ops {
-        let key = match op {
-            PatchOp::Set { key, .. } => key.as_str(),
-            PatchOp::Delete { key } => key.as_str(),
-            PatchOp::Increment { key, .. } => key.as_str(),
-            PatchOp::Append { key, .. } => key.as_str(),
-        };
-
-        if matches!(
-            effective_permission(key),
-            StatePermissions::None | StatePermissions::Read
-        ) {
-            return Some("state write forbidden by policy".into());
-        }
-
-        for rule in &policy.rules {
-            if let PolicyRule::StateWriteGuard {
-                key: guarded_key,
-                max_value,
-            } = rule
-            {
-                if guarded_key == key {
-                    if let Some(StateValue::Int(current)) = current_state.get(key) {
-                        if *current > *max_value {
-                            return Some(format!(
-                                "state write guard: key '{key}' value {current} exceeds max {max_value}"
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    None
+    policy::engine::check_state_patch(policy, current_state, patch).err()
 }

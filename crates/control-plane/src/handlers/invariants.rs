@@ -25,7 +25,10 @@ pub async fn create_invariant(
     Json(req): Json<CreateInvariantRequest>,
 ) -> Result<(axum::http::StatusCode, Json<RegisteredInvariant>), ApiError> {
     let epoch = state.epoch.load(std::sync::atomic::Ordering::SeqCst);
-    let registered = state.invariant_store.register(req.name, req.kind, epoch);
+    let registered = state
+        .invariant_store
+        .register(req.name, req.kind, epoch)
+        .map_err(ApiError::from)?;
     Ok((axum::http::StatusCode::CREATED, Json(registered)))
 }
 
@@ -126,6 +129,13 @@ async fn evaluate_invariant(
             key,
             expected_value,
         } => {
+            state.cell_registry.get(cell_id).await.map_err(|e| {
+                use azulejos_core::error::AzulejosError;
+                match e {
+                    AzulejosError::CellNotFound(_) => ApiError::not_found("cell not found"),
+                    _ => ApiError::internal(e.to_string()),
+                }
+            })?;
             let cell_state = state
                 .state_store
                 .load(cell_id)

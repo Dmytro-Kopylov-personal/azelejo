@@ -50,7 +50,10 @@ pub async fn create_scenario(
 ) -> Result<(axum::http::StatusCode, Json<RegisteredScenario>), ApiError> {
     validate_scenario(&scenario)?;
     let epoch = state.epoch.load(std::sync::atomic::Ordering::SeqCst);
-    let registered = state.scenario_store.register(scenario, epoch);
+    let registered = state
+        .scenario_store
+        .register(scenario, epoch)
+        .map_err(ApiError::from)?;
     Ok((axum::http::StatusCode::CREATED, Json(registered)))
 }
 

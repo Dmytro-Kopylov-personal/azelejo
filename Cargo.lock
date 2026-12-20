@@ -95,8 +95,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "thiserror 1.0.69",
- "tokio",
  "tracing",
  "uuid",
 ]
@@ -344,7 +342,6 @@ dependencies = [
  "axum",
  "azulejos-core",
  "base64 0.22.1",
- "cell-executor",
  "chrono",
  "graph",
  "messaging",
@@ -354,7 +351,6 @@ dependencies = [
  "serde",
  "serde_json",
  "state-store",
- "thiserror 1.0.69",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -945,13 +941,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "azulejos-core",
- "chrono",
  "petgraph",
  "rusqlite",
- "serde",
  "serde_json",
- "thiserror 1.0.69",
- "tokio",
  "tracing",
  "uuid",
 ]
@@ -1422,11 +1414,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "azulejos-core",
- "chrono",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
  "tracing",
 ]
 
@@ -1600,10 +1587,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "azulejos-core",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tracing",
 ]
 
 [[package]]
@@ -1778,7 +1761,6 @@ dependencies = [
  "azulejos-core",
  "base64 0.22.1",
  "chrono",
- "hex",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2095,9 +2077,7 @@ dependencies = [
  "azulejos-core",
  "chrono",
  "rusqlite",
- "serde",
  "serde_json",
- "thiserror 1.0.69",
  "tokio",
  "tracing",
  "uuid",

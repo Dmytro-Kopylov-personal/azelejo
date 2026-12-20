@@ -17,6 +17,11 @@ pub struct AuditRecord {
     /// SHA-256 of the previous AuditRecord's canonical JSON for this cell.
     /// `None` for the first record of a cell (genesis).
     pub prev_record_digest: Option<ContentDigest>,
+    /// SHA-256 of the associated `Receipt` JSON, binding the receipt into the
+    /// per-cell Merkle audit chain. `None` only for legacy rows migrated from
+    /// older databases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_digest: Option<ContentDigest>,
 }
 
 /// Map a `TransitionStatus` to its string event type stored in `audit_records`.

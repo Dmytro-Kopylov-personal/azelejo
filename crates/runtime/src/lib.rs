@@ -25,25 +25,31 @@ use azulejos_core::transition::{TransitionInput, TransitionResult};
 ///
 /// ```json
 /// {
-///   "state":   { "<key>": <StateValue>, ... },
-///   "payload": "<base64-encoded bytes>" | null
+///   "state":      { "<key>": <StateValue>, ... },
+///   "payload":    "<base64-encoded bytes>" | null,
+///   "tick_epoch": 1,
+///   "messages":   [ { "from": "<uuid>", "channel": "<id>", "payload": "<base64>" } ]
 /// }
 /// ```
 ///
 /// - `state`: the cell's current state document (`BTreeMap<String, StateValue>`)
-/// - `payload`: the raw invocation payload, base64-encoded; `null` if no payload
+/// - `payload`: the raw invocation payload, base64-encoded; `null` if absent or empty
+/// - `tick_epoch`: present on tick transitions, omitted on direct invocations
+/// - `messages`: drained mailbox messages; omitted when empty
 ///
 /// ## WasmOutput (JSON read from WASM memory after `run`)
 ///
 /// ```json
 /// {
-///   "ops":  [ { "op": "set"|"delete"|"increment"|"append", ... } ],
-///   "logs": [ "<message>", ... ]
+///   "ops":      [ { "op": "set"|"delete"|"increment"|"append", ... } ],
+///   "logs":     [ "<message>", ... ],
+///   "messages": [ { "to": "<uuid>", "channel": "<id>", "payload": "<base64>" } ]
 /// }
 /// ```
 ///
 /// - `ops`: `PatchOp` variants serialised with `#[serde(tag = "op", rename_all = "snake_case")]`
 /// - `logs`: human-readable log strings emitted during the transition
+/// - `messages`: optional (defaults to `[]`); outgoing messages routed on tick transitions
 ///
 /// ## Limits
 ///

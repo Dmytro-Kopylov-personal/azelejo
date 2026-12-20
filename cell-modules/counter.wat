@@ -1,8 +1,7 @@
 ;; counter.wat — standalone Azulejos cell module (WAT format)
 ;;
-;; This is the simplest possible real cell: it reads state["count"] from the
-;; WasmInput the host writes into its memory, increments it, and returns a
-;; WasmOutput containing a single `increment` patch op and a log line.
+;; This is a minimal static WAT cell: it ignores WasmInput and returns a
+;; constant WasmOutput containing a single `increment` patch op and a log line.
 ;;
 ;; ── Build ──────────────────────────────────────────────────────────────────
 ;;   wat2wasm counter.wat -o counter.wasm
@@ -22,7 +21,7 @@
 ;;
 ;;   {
 ;;     "state":      { "count": 42, … },  ← current cell state (BTreeMap)
-;;     "payload":    "<base64>" | null,   ← invocation payload (omitted if absent)
+;;     "payload":    "<base64>" | null,   ← invocation payload (null if absent/empty)
 ;;     "tick_epoch": 7                    ← epoch number (omitted for direct invoke)
 ;;   }
 ;;

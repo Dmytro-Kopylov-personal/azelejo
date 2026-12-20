@@ -112,9 +112,9 @@ impl SnapshotStore for SqliteSnapshotStore {
     async fn save(&self, snapshot: Snapshot) -> Result<()> {
         let conn = Arc::clone(&self.conn);
         let id_str = snapshot.id.0.to_string();
-        let epoch_i = snapshot.epoch as i64;
+        let epoch_i = i64::try_from(snapshot.epoch).unwrap_or(i64::MAX);
         let taken_at = snapshot.taken_at.to_rfc3339();
-        let cell_count_i = snapshot.cells.len() as i64;
+        let cell_count_i = i64::try_from(snapshot.cells.len()).unwrap_or(i64::MAX);
         let json = serde_json::to_vec(&snapshot)?;
         tokio::task::spawn_blocking(move || {
             let db = conn
@@ -197,9 +197,9 @@ impl SnapshotStore for SqliteSnapshotStore {
                     .with_timezone(&Utc);
                 out.push(SnapshotMeta {
                     id: SnapshotId(uuid),
-                    epoch: epoch as u64,
+                    epoch: u64::try_from(epoch).unwrap_or(0),
                     taken_at,
-                    cell_count: cell_count as usize,
+                    cell_count: usize::try_from(cell_count).unwrap_or(0),
                 });
             }
             Ok(out)

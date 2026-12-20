@@ -26,6 +26,37 @@ pub enum StateValue {
     Map(BTreeMap<String, StateValue>),
 }
 
+impl StateValue {
+    /// Validate that all nested floats are finite and normalize `-0.0` to `0.0`
+    /// so JSON serialization round-trips cleanly and produces canonical digests.
+    pub fn validate_and_normalize(&mut self) -> crate::error::Result<()> {
+        match self {
+            StateValue::Float(f) => {
+                if !f.is_finite() {
+                    return Err(crate::error::AzulejosError::Internal(
+                        "non-finite float (NaN/Infinity) is not allowed in cell state".into(),
+                    ));
+                }
+                if *f == 0.0 {
+                    *f = 0.0;
+                }
+            }
+            StateValue::List(items) => {
+                for item in items {
+                    item.validate_and_normalize()?;
+                }
+            }
+            StateValue::Map(map) => {
+                for value in map.values_mut() {
+                    value.validate_and_normalize()?;
+                }
+            }
+            StateValue::Bool(_) | StateValue::Int(_) | StateValue::Text(_) => {}
+        }
+        Ok(())
+    }
+}
+
 /// The current persisted state of a cell.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CellState {
@@ -63,7 +94,9 @@ impl StatePatch {
         for op in &self.ops {
             match op {
                 PatchOp::Set { key, value } => {
-                    result.insert(key.clone(), value.clone());
+                    let mut v = value.clone();
+                    v.validate_and_normalize()?;
+                    result.insert(key.clone(), v);
                 }
                 PatchOp::Delete { key } => {
                     result.remove(key);
@@ -86,11 +119,13 @@ impl StatePatch {
                     result.insert(key.clone(), StateValue::Int(new_int));
                 }
                 PatchOp::Append { key, value } => {
+                    let mut v = value.clone();
+                    v.validate_and_normalize()?;
                     let entry = result
                         .entry(key.clone())
                         .or_insert_with(|| StateValue::List(vec![]));
                     match entry {
-                        StateValue::List(v) => v.push(value.clone()),
+                        StateValue::List(list) => list.push(v),
                         other => {
                             return Err(crate::error::AzulejosError::Internal(format!(
                                 "Append: key '{key}' has non-List value ({other:?})"
